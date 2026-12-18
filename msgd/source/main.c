@@ -336,12 +336,40 @@ static Result acc_load_id_token_cache(Service *mgr, char *out_buf, size_t out_ca
     return 0;
 }
 
+static Result acc_set_system_program_id(Service *mgr) {
+    /*
+     * IManagerForSystemService::SetSystemProgramIdentification (CMIF cmd 100):
+     *   in raw:  u64 pid_placeholder (with in_send_pid = true)
+     *   in buf:  16-byte SystemProgramIdentification (HipcPointer | In | FixedSize)
+     * Required on HOS before EnsureIdTokenCacheAsync / LoadIdTokenCache, which
+     * otherwise return 0x527c (nn::account 2124-0041).
+     */
+    struct {
+        u64 program_id;
+        u32 flags;
+        u32 reserved;
+    } sys_prog_id = { 0x0100000000001000ULL, 0, 0 };
+    u64 pid_placeholder = 0;
+    return serviceDispatchIn(mgr, 100, pid_placeholder,
+        .in_send_pid = true,
+        .buffer_attrs = { SfBufferAttr_In | SfBufferAttr_HipcPointer | SfBufferAttr_FixedSize },
+        .buffers = { { &sys_prog_id, sizeof(sys_prog_id) } },
+    );
+}
+
 static bool acc_fetch_id_token(AccountUid uid, char *out_buf, size_t out_cap) {
     memset(out_buf, 0, out_cap);
     Service mgr;
     Result rc = acc_open_baas_manager(uid, &mgr);
     if (R_FAILED(rc)) {
         lg("acc GetBaasAccountManagerForSystemService failed rc=0x%x", rc);
+        return false;
+    }
+
+    rc = acc_set_system_program_id(&mgr);
+    if (R_FAILED(rc)) {
+        lg("acc SetSystemProgramIdentification failed rc=0x%x", rc);
+        serviceClose(&mgr);
         return false;
     }
 
@@ -372,6 +400,7 @@ static bool acc_fetch_id_token(AccountUid uid, char *out_buf, size_t out_cap) {
         memset(out_buf, 0, out_cap);
         return false;
     }
+    lg("acc id_token fetched (len=%u)", (unsigned)strlen(out_buf));
     return true;
 }
 

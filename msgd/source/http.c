@@ -310,6 +310,12 @@ OpmsgHttpResult opmsg_http_request(
         u32 ev = 0;
         rc = sslConnectionPoll(&conn, SslPollEvent_Read, &ev, slice);
         if (R_FAILED(rc)) {
+            u32 mod = R_MODULE(rc);
+            u32 desc = R_DESCRIPTION(rc);
+            /* HOS ssl Poll returns TimedOut (205) / WouldBlock (204) on idle long-poll slices. */
+            if ((mod == 123 && (desc == 204 || desc == 205)) || (mod == 1 && desc == 117)) {
+                continue;
+            }
             if (total > 0) break;
             result = OPMSG_HTTP_ERR_TLS;
             goto done;

@@ -212,11 +212,11 @@ static bool ensure_ovln_sender(void) {
     return g_ovln_ok;
 }
 
-static void send_dm_toast(const char *from_username, uint64_t from_nsa_id) {
+static void send_dm_toast(const char *from_username, const char *preview, uint64_t from_nsa_id) {
     if (!ensure_ovln_sender()) return;
 
     OpmsgOvlnPayload payload;
-    opmsg_build_ovln_payload(&payload, from_username, from_nsa_id, &g_ovln_seq);
+    opmsg_build_ovln_payload(&payload, from_username, preview, from_nsa_id, &g_ovln_seq);
 
     OvlnRawMessage msg;
     memset(&msg, 0, sizeof(msg));
@@ -1031,7 +1031,11 @@ static OpmsgHttpResult poll_events(const OpmsgConfig *cfg, bool seed_only, bool 
     if (!seed_only) {
         for (size_t i = 0; i < count; i++) {
             if (notify_mask[i]) {
-                send_dm_toast(g_tmp_events[i].from_username, g_tmp_events[i].from_nsa_id);
+                send_dm_toast(
+                    g_tmp_events[i].from_username,
+                    g_tmp_events[i].preview,
+                    g_tmp_events[i].from_nsa_id
+                );
             }
         }
     }

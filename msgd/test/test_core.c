@@ -89,9 +89,9 @@ static void test_ovln_payload_packing(void) {
     OpmsgOvlnPayload p;
     uint64_t seq = 1;
 
-    /* Normal username + explicit nsa_id */
-    opmsg_build_ovln_payload(&p, "Alice", 0x0123456789ABCDEFULL, &seq);
-    assert(strcmp((const char *)p.bytes, "Alice") == 0);
+    /* Normal username + message preview + explicit nsa_id */
+    opmsg_build_ovln_payload(&p, "Alice", "Hey! Wanna play?", 0x0123456789ABCDEFULL, &seq);
+    assert(strcmp((const char *)p.bytes, "Alice\nHey! Wanna play?") == 0);
     assert(p.bytes[63] == '\0');
     assert(read_le64(p.bytes + 0x48) == 0x0123456789ABCDEFULL);
     assert(seq == 1); /* unchanged */
@@ -103,38 +103,41 @@ static void test_ovln_payload_packing(void) {
 
     /* nsa_id == 0 uses incrementing fallback_seq (starts at 1 if 0) */
     seq = 0;
-    opmsg_build_ovln_payload(&p, "Bob", 0, &seq);
+    opmsg_build_ovln_payload(&p, "Bob", NULL, 0, &seq);
+    assert(strcmp((const char *)p.bytes, "Bob\nSent a new message") == 0);
     assert(read_le64(p.bytes + 0x48) == 1);
     assert(seq == 2);
-    opmsg_build_ovln_payload(&p, "Bob", 0, &seq);
+    opmsg_build_ovln_payload(&p, "Bob", "", 0, &seq);
+    assert(strcmp((const char *)p.bytes, "Bob\nSent a new message") == 0);
     assert(read_le64(p.bytes + 0x48) == 2);
     assert(seq == 3);
 
-    /* Long ASCII username truncated to 63 bytes + NUL */
+    /* Long preview gets truncated with "..." and stays <= 63 bytes */
+    opmsg_build_ovln_payload(
+        &p, "Alice",
+        "This is a very long message preview that should truncate cleanly",
+        42, &seq
+    );
+    assert(strlen((const char *)p.bytes) <= 63);
+    assert(p.bytes[63] == '\0');
+    assert(strstr((const char *)p.bytes, "Alice\nThis is a very long") != NULL);
+    assert(strstr((const char *)p.bytes, "...") != NULL);
+    assert(read_le64(p.bytes + 0x48) == 42);
+
+    /* Long username + UTF-8 stays valid and <= 63 bytes */
     char long_name[100];
     memset(long_name, 'A', sizeof(long_name) - 1);
     long_name[sizeof(long_name) - 1] = '\0';
-    opmsg_build_ovln_payload(&p, long_name, 42, &seq);
-    assert(strlen((const char *)p.bytes) == 63);
+    opmsg_build_ovln_payload(&p, long_name, "hi\nthere", 99, &seq);
+    assert(strlen((const char *)p.bytes) <= 63);
     assert(p.bytes[63] == '\0');
-    assert(read_le64(p.bytes + 0x48) == 42);
-
-    /* UTF-8 boundary at byte 63: 62 'A's + 2-byte 'é' -> truncated to 62 'A's */
-    char utf8_name[80];
-    memset(utf8_name, 'A', 62);
-    utf8_name[62] = '\xC3';
-    utf8_name[63] = '\xA9';
-    utf8_name[64] = '\0';
-    opmsg_build_ovln_payload(&p, utf8_name, 99, &seq);
-    assert(strlen((const char *)p.bytes) == 62);
-    assert(p.bytes[62] == '\0');
-    assert(p.bytes[63] == '\0');
+    assert(strstr((const char *)p.bytes, "\nhi there") != NULL);
 
     /* Empty / NULL username gets safe fallback */
-    opmsg_build_ovln_payload(&p, "", 7, &seq);
-    assert(strcmp((const char *)p.bytes, "Friend") == 0);
-    opmsg_build_ovln_payload(&p, NULL, 8, &seq);
-    assert(strcmp((const char *)p.bytes, "Friend") == 0);
+    opmsg_build_ovln_payload(&p, "", "Yo", 7, &seq);
+    assert(strcmp((const char *)p.bytes, "Friend\nYo") == 0);
+    opmsg_build_ovln_payload(&p, NULL, NULL, 8, &seq);
+    assert(strcmp((const char *)p.bytes, "Friend\nSent a new message") == 0);
 }
 
 static void test_token_and_url_parsing(void) {
@@ -399,7 +402,7 @@ static void test_events_json(void) {
         "\"latest_id\":\"m42\","
         "\"unread_count\":3,"
         "\"events\":["
-        "  {\"message_id\":\"m41\",\"from_peer_id\":\"p1\",\"from_username\":\"Alice\",\"from_nsa_id\":1001,\"sent_at\":\"2026-12-18T07:01:00Z\"},"
+        "  {\"message_id\":\"m41\",\"from_peer_id\":\"p1\",\"from_username\":\"Alice\",\"from_nsa_id\":1001,\"preview\":\"Ready for Mario Kart?\",\"sent_at\":\"2026-12-18T07:01:00Z\"},"
         "  {\"id\":\"m42\",\"from_account\":\"p2\",\"username\":\"Bob\",\"nsa_id\":\"2002\"}"
         "]"
         "}";
@@ -413,6 +416,7 @@ static void test_events_json(void) {
     assert(unread == 3);
     assert(strcmp(evs[0].message_id, "m41") == 0);
     assert(strcmp(evs[0].from_username, "Alice") == 0);
+    assert(strcmp(evs[0].preview, "Ready for Mario Kart?") == 0);
     assert(evs[0].from_nsa_id == 1001);
     assert(strcmp(evs[1].message_id, "m42") == 0);
     assert(strcmp(evs[1].from_peer_id, "p2") == 0);

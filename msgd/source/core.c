@@ -984,6 +984,8 @@ static bool parse_one_event(JsonCur *c, OpmsgEvent *out) {
             if (!j_read_string_or_scalar(c, out->from_username, sizeof(out->from_username))) return false;
         } else if (strcmp(key, "from_nsa_id") == 0 || strcmp(key, "nsa_id") == 0) {
             if (!j_read_u64_flex(c, &out->from_nsa_id)) return false;
+        } else if (strcmp(key, "preview") == 0 || strcmp(key, "last_message") == 0) {
+            if (!j_read_string_or_scalar(c, out->preview, sizeof(out->preview))) return false;
         } else if (strcmp(key, "sent_at") == 0 || strcmp(key, "sent_at_unix") == 0) {
             if (!j_read_string_or_scalar(c, out->sent_at, sizeof(out->sent_at))) return false;
         } else {
@@ -1107,17 +1109,72 @@ size_t opmsg_build_send_body_json(const char *body, char *out, size_t out_cap) {
     return pos;
 }
 
+static size_t sanitize_single_line_trim(char *dst, size_t dst_cap, const char *src) {
+    if (!dst || dst_cap == 0) return 0;
+    dst[0] = '\0';
+    if (!src) return 0;
+
+    char tmp[OPMSG_PREVIEW_MAX];
+    size_t pos = 0;
+    bool prev_space = true;
+    for (const unsigned char *p = (const unsigned char *)src; *p && pos < sizeof(tmp) - 1; p++) {
+        unsigned char c = *p;
+        if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
+            if (!prev_space) {
+                tmp[pos++] = ' ';
+                prev_space = true;
+            }
+        } else if (c >= 0x20U) {
+            tmp[pos++] = (char)c;
+            prev_space = false;
+        }
+    }
+    while (pos > 0 && tmp[pos - 1] == ' ') pos--;
+    tmp[pos] = '\0';
+    return opmsg_utf8_copy(dst, dst_cap, tmp, pos);
+}
+
 void opmsg_build_ovln_payload(
     OpmsgOvlnPayload *out,
     const char *from_username,
+    const char *preview,
     uint64_t from_nsa_id,
     uint64_t *fallback_seq
 ) {
     if (!out) return;
     memset(out->bytes, 0, sizeof(out->bytes));
 
-    const char *name = (from_username && from_username[0] != '\0') ? from_username : "Friend";
-    opmsg_utf8_copy((char *)out->bytes, OPMSG_USERNAME_MAX, name, strlen(name));
+    char clean_name[OPMSG_USERNAME_MAX];
+    size_t name_len = sanitize_single_line_trim(clean_name, 25, from_username);
+    if (name_len == 0) {
+        strcpy(clean_name, "Friend");
+        name_len = 6;
+    }
+
+    char clean_prev[OPMSG_PREVIEW_MAX];
+    size_t prev_len = sanitize_single_line_trim(clean_prev, sizeof(clean_prev), preview);
+    const char *sub = (prev_len > 0) ? clean_prev : "Sent a new message";
+    size_t sub_len = (prev_len > 0) ? prev_len : strlen(sub);
+
+    /* Fit line 2 inside ~26 bytes (never wraps on 268 px toast) and total <= 63 bytes. */
+    size_t max_sub = OPMSG_USERNAME_MAX - 1 - name_len - 1;
+    if (max_sub > 26) max_sub = 26;
+
+    char sub_fit[OPMSG_USERNAME_MAX];
+    if (sub_len > max_sub && max_sub >= 4) {
+        size_t keep = opmsg_utf8_copy(sub_fit, max_sub - 2, sub, sub_len);
+        while (keep > 0 && sub_fit[keep - 1] == ' ') keep--;
+        memcpy(sub_fit + keep, "...", 3);
+        sub_fit[keep + 3] = '\0';
+    } else {
+        opmsg_utf8_copy(sub_fit, max_sub + 1, sub, sub_len);
+    }
+
+    char combined[OPMSG_USERNAME_MAX];
+    int n = snprintf(combined, sizeof(combined), "%s\n%s", clean_name, sub_fit);
+    if (n > 0) {
+        opmsg_utf8_copy((char *)out->bytes, OPMSG_USERNAME_MAX, combined, (size_t)n);
+    }
 
     uint64_t dedup = from_nsa_id;
     if (dedup == 0) {

@@ -29,6 +29,7 @@ typedef struct OpmsgEvent {
     char     message_id[OPMSG_ID_MAX];
     char     from_peer_id[OPMSG_PEER_ID_MAX];
     char     from_username[OPMSG_USERNAME_MAX];
+    char     preview[OPMSG_PREVIEW_MAX];
     uint64_t from_nsa_id;
     char     sent_at[OPMSG_TIMESTAMP_MAX];
 } OpmsgEvent;
@@ -131,10 +132,12 @@ bool opmsg_parse_events_json(
 /* Builds {"body":"..."} JSON payload. Returns bytes written (excluding NUL), or 0 on error. */
 size_t opmsg_build_send_body_json(const char *body, char *out, size_t out_cap);
 
-/* Packs an ovln:snd tag 10001 payload (0x50 bytes). Uses *fallback_seq (incremented) when nsa_id == 0. */
+/* Packs an ovln:snd tag 10001 payload (0x50 bytes): "<username>\n<preview>" + nsa_id.
+ * Uses *fallback_seq (incremented) when nsa_id == 0. */
 void opmsg_build_ovln_payload(
     OpmsgOvlnPayload *out,
     const char *from_username,
+    const char *preview,
     uint64_t from_nsa_id,
     uint64_t *fallback_seq
 );

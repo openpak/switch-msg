@@ -1,0 +1,15 @@
+# Build outputs
+/msgd/build/
+/msgd/openpak-msgd.elf
+/msgd/openpak-msgd.nso
+/msgd/openpak-msgd.nsp
+/msgd/openpak-msgd.npdm
+/msgd/openpak-msgd.map
+/msgd/test/out/
+
+/overlay/build/
+/overlay/openpak-msg.elf
+/overlay/openpak-msg.nacp
+/overlay/openpak-msg.nro
+/overlay/openpak-msg.ovl
+/overlay/openpak-msg.map

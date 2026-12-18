@@ -36,7 +36,8 @@ bool opmsg_http_is_ready(void);
 
 /*
  * Performs an HTTPS GET or POST against cfg->host:cfg->port + cfg->base_path + path_and_query.
- * Sends Authorization: Bearer <cfg->token> (never logged).
+ * Sends Authorization: Bearer <bearer_override> when bearer_override is non-NULL and non-empty,
+ * otherwise Authorization: Bearer <cfg->token> (never logged).
  * If idempotency_key is non-NULL, includes Idempotency-Key header.
  * If cancel_flag is non-NULL and becomes true while waiting on the response, returns OPMSG_HTTP_CANCELLED.
  * Response body pointers remain valid until the next call to opmsg_http_request.
@@ -48,6 +49,7 @@ OpmsgHttpResult opmsg_http_request(
     const char *req_body,
     size_t req_body_len,
     const char *idempotency_key,
+    const char *bearer_override,
     uint32_t timeout_ms,
     const volatile bool *cancel_flag,
     OpmsgHttpResponse *out_resp

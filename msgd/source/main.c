@@ -6,10 +6,19 @@
  * and serves the "opmsg" CMIF IPC interface (up to 4 concurrent sessions) to
  * openpak-msg.ovl and the native Community applet.
  *
- * Token config: sdmc:/atmosphere/config/openpak/msg_token.json
- *   {"base_url": "https://lp1.nso.nintendo.net", "token": "<scoped-dm-token>"}
- * If absent or invalid, the sysmodule stays alive quietly with authenticated=0
- * and re-checks every 15 seconds. Raw tokens are never logged.
+ * Authentication:
+ *   - Default: automatic multi-profile login via acc:u1 (AccountServiceType_System).
+ *     Enumerates local profiles, checks BAAS link status, fetches the selected profile's
+ *     id_token via IManagerForSystemService, and exchanges it at
+ *     POST /_openpak/chat/device-token for a scoped RS256 chat:dm bearer token (refreshed
+ *     after 12 hours or on HTTP 401). Auto mode picks the sole linked profile or follows
+ *     accountGetLastOpenedUser() when multiple linked profiles exist; clients may pin a
+ *     profile (or return to Auto) via OPMSG_CMD_SELECT_PROFILE.
+ *   - Optional override: sdmc:/atmosphere/config/openpak/msg_token.json
+ *     {"base_url": "https://lp1.nso.nintendo.net", "token": "<scoped-dm-token>"}
+ *     When token is non-empty, it overrides acc:u1 auth ("Manual token").
+ *     When token is empty/omitted, base_url still overrides the default host (e.g. staging).
+ *   Raw tokens are never logged.
  */
 #include <stdarg.h>
 #include <stdio.h>
@@ -27,13 +36,17 @@
  * 2 MiB alignment constraint in pool_partition 2 while keeping RAM usage low.
  * All large buffers (BSD tmem, HTTP response, cache, thread stack) are static BSS.
  */
-#define INNER_HEAP_SIZE   0x40000U
-#define POLLER_STACK_SIZE 0x10000U
-#define LOG_PATH          "sdmc:/atmosphere/openpak-msgd.log"
-#define TOKEN_RECHECK_MS  15000ULL
-#define OFFLINE_RETRY_MS  5000ULL
-#define ERROR_RETRY_MS    5000ULL
-#define KERNEL_ERR_CLOSED 0xf601U
+#define INNER_HEAP_SIZE       0x40000U
+#define POLLER_STACK_SIZE     0x10000U
+#define LOG_PATH              "sdmc:/atmosphere/openpak-msgd.log"
+#define PROFILE_CHECK_MS      15000ULL
+#define TOKEN_REFRESH_MS      (12ULL * 3600ULL * 1000ULL)
+#define ACC_ASYNC_TIMEOUT_NS  (10ULL * 1000ULL * 1000ULL * 1000ULL)
+#define AUTH_BACKOFF_FIRST_MS 15000ULL
+#define AUTH_BACKOFF_MAX_MS   30000ULL
+#define OFFLINE_RETRY_MS      5000ULL
+#define ERROR_RETRY_MS        5000ULL
+#define KERNEL_ERR_CLOSED     0xf601U
 
 u32 __nx_applet_type = AppletType_None;
 u32 __nx_fs_num_sessions = 1;
@@ -80,19 +93,60 @@ static Thread      g_poller_thread;
 static volatile bool g_running = true;
 static volatile bool g_wake_poller = false;
 static volatile bool g_refresh_requested = false;
+static volatile bool g_profile_changed = false;
+
+/* Profile & auth state protected by g_lock. */
+static OpmsgProfile g_profiles[OPMSG_MAX_PROFILES];
+static uint32_t     g_profile_count = 0;
+static bool         g_pinned = false;
+static AccountUid   g_pinned_uid = { { 0, 0 } };
+static AccountUid   g_active_uid = { { 0, 0 } };
+static bool         g_using_manual_token = false;
+static u64          g_token_obtained_ms = 0;
+
+/* Poller-thread-only acc:u1 and backoff state. */
+static bool g_acc_inited = false;
+static bool g_force_reauth = false;
+static u32  g_auth_fail_count = 0;
+static u64  g_auth_retry_after_ms = 0;
 
 static OvlnSender g_ovln_sender;
 static bool       g_ovln_inited = false;
 static bool       g_ovln_ok = false;
 static uint64_t   g_ovln_seq = 1;
 
-/* Scratch arrays used exclusively by the poller thread. */
+/* Scratch buffers used exclusively by the poller thread (kept in BSS off the stack). */
 static OpmsgConversation g_tmp_convs[OPMSG_MAX_CONVERSATIONS];
 static OpmsgMessage      g_tmp_msgs[OPMSG_MAX_MESSAGES];
 static OpmsgEvent        g_tmp_events[OPMSG_MAX_EVENTS];
+static OpmsgProfile      g_tmp_profiles[OPMSG_MAX_PROFILES];
+static OpmsgConfig       g_poll_cfg;
+static OpmsgConfig       g_base_cfg;
+static OpmsgConfig       g_file_cfg;
+static char              g_file_buf[OPMSG_TOKEN_MAX + 1024];
+static char              g_id_token_buf[OPMSG_TOKEN_MAX];
+static char              g_chat_token_buf[OPMSG_TOKEN_MAX];
 
 static u64 now_ms(void) {
     return armTicksToNs(armGetSystemTick()) / 1000000ULL;
+}
+
+static size_t bounded_strlen(const char *s, size_t max_len) {
+    size_t n = 0;
+    while (n < max_len && s[n] != '\0') n++;
+    return n;
+}
+
+static bool uid_eq(AccountUid a, AccountUid b) {
+    return a.uid[0] == b.uid[0] && a.uid[1] == b.uid[1];
+}
+
+static bool is_network_connected(void) {
+    NifmInternetConnectionType type = 0;
+    NifmInternetConnectionStatus status = 0;
+    u32 strength = 0;
+    Result rc = nifmGetInternetConnectionStatus(&type, &strength, &status);
+    return R_SUCCEEDED(rc) && status == NifmInternetConnectionStatus_Connected;
 }
 
 static void rotate_log_if_needed(void) {
@@ -181,61 +235,504 @@ static void send_dm_toast(const char *from_username, uint64_t from_nsa_id) {
     }
 }
 
-/* ---- Token loading --------------------------------------------------------------------- */
+/* ---- acc:u1 BAAS & config loading (poller thread only) --------------------------------- */
 
-static bool reload_token_config(void) {
-    FILE *f = fopen(OPMSG_TOKEN_PATH, "rb");
-    if (!f) {
-        mutexLock(&g_lock);
-        bool was_auth = g_cache.status.authenticated != 0;
-        g_cache.status.authenticated = 0;
-        g_cache.status.last_error = OPMSG_ERR_NOT_AUTHENTICATED;
-        if (was_auth) {
-            opmsg_cache_clear_data(&g_cache);
-            memset(&g_cfg, 0, sizeof(g_cfg));
-            lg("token file removed; entering unauthenticated state");
+static bool ensure_acc_init(void) {
+    if (g_acc_inited) return true;
+    Result rc = accountInitialize(AccountServiceType_System);
+    if (R_SUCCEEDED(rc)) {
+        g_acc_inited = true;
+        lg("accountInitialize(acc:u1) succeeded");
+        return true;
+    }
+    lg("accountInitialize(acc:u1) failed rc=0x%x", rc);
+    return false;
+}
+
+static Result acc_open_baas_manager(AccountUid uid, Service *out_mgr) {
+    memset(out_mgr, 0, sizeof(*out_mgr));
+    return serviceDispatchIn(accountGetServiceSession(), 102, uid,
+        .out_num_objects = 1,
+        .out_objects = out_mgr,
+    );
+}
+
+static bool acc_check_profile_linked(AccountUid uid, uint64_t *out_nsa_id) {
+    if (out_nsa_id) *out_nsa_id = 0;
+    Service mgr;
+    Result rc = acc_open_baas_manager(uid, &mgr);
+    if (R_FAILED(rc)) return false;
+
+    Result avail_rc = serviceDispatch(&mgr, 0); /* CheckAvailability */
+    u64 nsa_id = 0;
+    Result id_rc = serviceDispatchOut(&mgr, 1, nsa_id); /* GetAccountId */
+    serviceClose(&mgr);
+
+    if (R_SUCCEEDED(avail_rc) && R_SUCCEEDED(id_rc) && nsa_id != 0) {
+        if (out_nsa_id) *out_nsa_id = nsa_id;
+        return true;
+    }
+    return false;
+}
+
+/*
+ * Waits on nn::account::detail::IAsyncContext returned by EnsureIdTokenCacheAsync.
+ * (0 = GetSystemEvent, 1 = Cancel, 2 = HasDone, 3 = GetResult.)
+ */
+static Result acc_wait_async_context(Service *async_ctx, u64 timeout_ns) {
+    Handle ev_handle = INVALID_HANDLE;
+    Result rc = serviceDispatch(async_ctx, 0,
+        .out_handle_attrs = { SfOutHandleAttr_HipcCopy },
+        .out_handles = &ev_handle,
+    );
+    if (R_FAILED(rc)) {
+        lg("acc IAsyncContext::GetSystemEvent failed rc=0x%x", rc);
+        return rc;
+    }
+
+    Event ev;
+    eventLoadRemote(&ev, ev_handle, false);
+    rc = eventWait(&ev, timeout_ns);
+    eventClose(&ev);
+
+    if (R_FAILED(rc)) {
+        lg("acc IAsyncContext wait failed rc=0x%x", rc);
+        serviceDispatch(async_ctx, 1); /* Cancel */
+        return rc;
+    }
+
+    rc = serviceDispatch(async_ctx, 3); /* GetResult */
+    if (R_FAILED(rc)) {
+        lg("acc IAsyncContext::GetResult failed rc=0x%x", rc);
+    }
+    return rc;
+}
+
+static Result acc_load_id_token_cache(Service *mgr, char *out_buf, size_t out_cap) {
+    memset(out_buf, 0, out_cap);
+    u32 sz = 0;
+    Result rc = serviceDispatchOut(mgr, 4, sz, /* LoadIdTokenCache (19.0.0+) */
+        .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_Out },
+        .buffers = { { out_buf, out_cap } },
+    );
+    if (R_FAILED(rc)) {
+        lg("acc LoadIdTokenCache(4) failed rc=0x%x; trying cmd 3", rc);
+        memset(out_buf, 0, out_cap);
+        sz = 0;
+        rc = serviceDispatchOut(mgr, 3, sz, /* LoadIdTokenCacheDeprecated */
+            .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_Out },
+            .buffers = { { out_buf, out_cap } },
+        );
+        if (R_FAILED(rc)) {
+            lg("acc LoadIdTokenCache(3) failed rc=0x%x", rc);
+            memset(out_buf, 0, out_cap);
+            return rc;
         }
-        mutexUnlock(&g_lock);
+    }
+    out_buf[out_cap - 1] = '\0';
+    if (sz < out_cap) {
+        out_buf[sz] = '\0';
+    }
+    return 0;
+}
+
+static bool acc_fetch_id_token(AccountUid uid, char *out_buf, size_t out_cap) {
+    memset(out_buf, 0, out_cap);
+    Service mgr;
+    Result rc = acc_open_baas_manager(uid, &mgr);
+    if (R_FAILED(rc)) {
+        lg("acc GetBaasAccountManagerForSystemService failed rc=0x%x", rc);
         return false;
     }
 
-    char buf[4096];
-    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
-    fclose(f);
-    buf[n] = '\0';
+    Service async_ctx;
+    memset(&async_ctx, 0, sizeof(async_ctx));
+    rc = serviceDispatch(&mgr, 2, /* EnsureIdTokenCacheAsync */
+        .out_num_objects = 1,
+        .out_objects = &async_ctx,
+    );
+    if (R_SUCCEEDED(rc)) {
+        rc = acc_wait_async_context(&async_ctx, ACC_ASYNC_TIMEOUT_NS);
+        serviceClose(&async_ctx);
+    } else {
+        lg("acc EnsureIdTokenCacheAsync failed rc=0x%x", rc);
+    }
 
-    OpmsgConfig parsed;
-    bool ok = opmsg_parse_token_json(buf, n, &parsed);
-    memset(buf, 0, sizeof(buf));
+    if (R_FAILED(rc)) {
+        serviceClose(&mgr);
+        return false;
+    }
+
+    rc = acc_load_id_token_cache(&mgr, out_buf, out_cap);
+    serviceClose(&mgr);
+    if (R_FAILED(rc) || out_buf[0] == '\0') {
+        if (R_SUCCEEDED(rc)) {
+            lg("acc LoadIdTokenCache returned empty token");
+        }
+        memset(out_buf, 0, out_cap);
+        return false;
+    }
+    return true;
+}
+
+static void record_auth_failure(u64 now) {
+    g_auth_fail_count++;
+    u64 backoff = (g_auth_fail_count <= 1) ? AUTH_BACKOFF_FIRST_MS : AUTH_BACKOFF_MAX_MS;
+    g_auth_retry_after_ms = now + backoff;
+}
+
+/*
+ * Enumerates local profiles via acc:u1, updates g_profiles under g_lock, and selects
+ * the target profile (unless manual_override is true, in which case no profile is active).
+ */
+static bool refresh_profiles(
+    bool manual_override,
+    AccountUid *out_target_uid,
+    char out_target_nick[OPMSG_NICKNAME_MAX]
+) {
+    if (out_target_uid) *out_target_uid = (AccountUid){ { 0, 0 } };
+    if (out_target_nick) out_target_nick[0] = '\0';
+
+    memset(g_tmp_profiles, 0, sizeof(g_tmp_profiles));
+    AccountUid uids[ACC_USER_LIST_SIZE];
+    memset(uids, 0, sizeof(uids));
+    s32 total = 0;
+    Result rc = accountListAllUsers(uids, ACC_USER_LIST_SIZE, &total);
+    if (R_FAILED(rc)) {
+        lg("accountListAllUsers failed rc=0x%x", rc);
+        return false;
+    }
+    if (total < 0) total = 0;
+    uint32_t count = (uint32_t)total;
+    if (count > OPMSG_MAX_PROFILES) count = OPMSG_MAX_PROFILES;
+
+    uint32_t linked_count = 0;
+    int first_linked = -1;
+    for (uint32_t i = 0; i < count; i++) {
+        g_tmp_profiles[i].uid[0] = uids[i].uid[0];
+        g_tmp_profiles[i].uid[1] = uids[i].uid[1];
+
+        AccountProfile prof;
+        if (R_SUCCEEDED(accountGetProfile(&prof, uids[i]))) {
+            AccountProfileBase base;
+            memset(&base, 0, sizeof(base));
+            if (R_SUCCEEDED(accountProfileGet(&prof, NULL, &base))) {
+                size_t nlen = bounded_strlen(base.nickname, sizeof(base.nickname));
+                opmsg_utf8_copy(
+                    g_tmp_profiles[i].nickname, sizeof(g_tmp_profiles[i].nickname),
+                    base.nickname, nlen
+                );
+            }
+            accountProfileClose(&prof);
+        }
+        if (g_tmp_profiles[i].nickname[0] == '\0') {
+            snprintf(g_tmp_profiles[i].nickname, sizeof(g_tmp_profiles[i].nickname), "User %u", (unsigned)(i + 1));
+        }
+
+        uint64_t nsa_id = 0;
+        if (acc_check_profile_linked(uids[i], &nsa_id)) {
+            g_tmp_profiles[i].linked = 1;
+            g_tmp_profiles[i].nsa_id = nsa_id;
+            if (first_linked < 0) first_linked = (int)i;
+            linked_count++;
+        }
+    }
+
+    bool pinned = false;
+    AccountUid pinned_uid = { { 0, 0 } };
+    mutexLock(&g_lock);
+    pinned = g_pinned;
+    pinned_uid = g_pinned_uid;
+    mutexUnlock(&g_lock);
+
+    int target_idx = -1;
+    if (!manual_override && linked_count > 0) {
+        if (pinned) {
+            for (uint32_t i = 0; i < count; i++) {
+                if (g_tmp_profiles[i].linked && uid_eq(uids[i], pinned_uid)) {
+                    target_idx = (int)i;
+                    break;
+                }
+            }
+        } else if (linked_count == 1) {
+            target_idx = first_linked;
+        } else {
+            AccountUid last = { { 0, 0 } };
+            if (R_SUCCEEDED(accountGetLastOpenedUser(&last)) && accountUidIsValid(&last)) {
+                for (uint32_t i = 0; i < count; i++) {
+                    if (g_tmp_profiles[i].linked && uid_eq(uids[i], last)) {
+                        target_idx = (int)i;
+                        break;
+                    }
+                }
+            }
+            if (target_idx < 0) {
+                target_idx = first_linked;
+            }
+        }
+    }
+
+    if (target_idx >= 0) {
+        g_tmp_profiles[target_idx].active = 1;
+        if (out_target_uid) *out_target_uid = uids[target_idx];
+        if (out_target_nick) {
+            memcpy(out_target_nick, g_tmp_profiles[target_idx].nickname, OPMSG_NICKNAME_MAX);
+        }
+    }
 
     mutexLock(&g_lock);
-    if (!ok) {
-        bool was_auth = g_cache.status.authenticated != 0;
-        g_cache.status.authenticated = 0;
-        g_cache.status.last_error = OPMSG_ERR_NOT_AUTHENTICATED;
-        if (was_auth) {
-            opmsg_cache_clear_data(&g_cache);
-            memset(&g_cfg, 0, sizeof(g_cfg));
-            lg("token file invalid; entering unauthenticated state");
+    memcpy(g_profiles, g_tmp_profiles, sizeof(g_profiles));
+    g_profile_count = count;
+    g_cache.status.profile_count = count;
+    if (!manual_override) {
+        g_cache.status.pinned = pinned ? 1U : 0U;
+        if (target_idx >= 0) {
+            memcpy(g_cache.status.active_nickname, g_tmp_profiles[target_idx].nickname, OPMSG_NICKNAME_MAX);
+        } else {
+            g_cache.status.active_nickname[0] = '\0';
         }
-        mutexUnlock(&g_lock);
+    }
+    mutexUnlock(&g_lock);
+
+    return target_idx >= 0;
+}
+
+/* Reads optional msg_token.json into g_base_cfg. Returns true if a manual token is present. */
+static bool load_override_config(void) {
+    opmsg_config_set_default(&g_base_cfg);
+
+    FILE *f = fopen(OPMSG_TOKEN_PATH, "rb");
+    if (!f) return false;
+
+    size_t n = fread(g_file_buf, 1, sizeof(g_file_buf) - 1, f);
+    fclose(f);
+    g_file_buf[n] = '\0';
+
+    bool ok = opmsg_parse_config_json(g_file_buf, n, &g_file_cfg);
+    memset(g_file_buf, 0, sizeof(g_file_buf));
+    if (!ok) {
+        memset(&g_file_cfg, 0, sizeof(g_file_cfg));
         return false;
     }
 
-    bool changed = (g_cache.status.authenticated == 0) ||
-                   (strcmp(parsed.base_url, g_cfg.base_url) != 0) ||
-                   (strcmp(parsed.token, g_cfg.token) != 0);
-    if (changed) {
-        g_cfg = parsed;
-        g_cache.status.authenticated = 1;
-        g_cache.status.last_error = OPMSG_OK;
+    g_base_cfg = g_file_cfg;
+    bool has_token = (g_base_cfg.token[0] != '\0');
+    memset(&g_file_cfg, 0, sizeof(g_file_cfg));
+    return has_token;
+}
+
+static bool exchange_device_token(
+    const OpmsgConfig *base_cfg,
+    AccountUid uid,
+    const char *nickname,
+    bool reset_cache,
+    u64 now
+) {
+    if (!acc_fetch_id_token(uid, g_id_token_buf, sizeof(g_id_token_buf))) {
+        record_auth_failure(now);
+        return false;
+    }
+
+    if (!opmsg_http_init()) {
+        memset(g_id_token_buf, 0, sizeof(g_id_token_buf));
+        record_auth_failure(now);
+        lg("opmsg_http_init failed during device-token exchange");
+        return false;
+    }
+
+    OpmsgHttpResponse resp;
+    OpmsgHttpResult hr = opmsg_http_request(
+        base_cfg, "POST", "/_openpak/chat/device-token",
+        NULL, 0, NULL, g_id_token_buf, 10000, NULL, &resp
+    );
+    memset(g_id_token_buf, 0, sizeof(g_id_token_buf));
+
+    if (hr != OPMSG_HTTP_OK) {
+        record_auth_failure(now);
+        lg("device-token exchange failed hr=%d", (int)hr);
+        return false;
+    }
+    if (resp.status != 200) {
+        record_auth_failure(now);
+        lg("device-token exchange HTTP %d", resp.status);
+        return false;
+    }
+
+    memset(g_chat_token_buf, 0, sizeof(g_chat_token_buf));
+    if (!opmsg_parse_device_token_json(resp.body, resp.body_len, g_chat_token_buf, sizeof(g_chat_token_buf))) {
+        memset(g_chat_token_buf, 0, sizeof(g_chat_token_buf));
+        record_auth_failure(now);
+        lg("device-token response parse failed");
+        return false;
+    }
+
+    mutexLock(&g_lock);
+    g_cfg = *base_cfg;
+    opmsg_utf8_copy(g_cfg.token, sizeof(g_cfg.token), g_chat_token_buf, strlen(g_chat_token_buf));
+    g_using_manual_token = false;
+    g_active_uid = uid;
+    g_token_obtained_ms = now;
+    g_cache.status.authenticated = 1;
+    g_cache.status.connected = 1;
+    g_cache.status.last_error = OPMSG_OK;
+    if (nickname) {
+        opmsg_utf8_copy(
+            g_cache.status.active_nickname, sizeof(g_cache.status.active_nickname),
+            nickname, strlen(nickname)
+        );
+    }
+    if (reset_cache) {
         opmsg_cache_clear_data(&g_cache);
         g_ovln_seq = 1;
-        lg("loaded token config for host=%s port=%u", g_cfg.host, (unsigned)g_cfg.port);
     }
     mutexUnlock(&g_lock);
-    memset(&parsed, 0, sizeof(parsed));
+
+    memset(g_chat_token_buf, 0, sizeof(g_chat_token_buf));
+    g_auth_fail_count = 0;
+    g_auth_retry_after_ms = 0;
+    g_force_reauth = false;
+    lg("signed in via acc:u1 BAAS host=%s profile=%s", base_cfg->host, nickname ? nickname : "");
     return true;
+}
+
+static bool sync_auth_and_profile(bool immediate_retry) {
+    u64 now = now_ms();
+    bool has_manual = load_override_config();
+
+    if (has_manual) {
+        if (ensure_acc_init()) {
+            refresh_profiles(true, NULL, NULL);
+        }
+        mutexLock(&g_lock);
+        bool changed = !g_using_manual_token ||
+                       (g_cache.status.authenticated == 0) ||
+                       (strcmp(g_base_cfg.base_url, g_cfg.base_url) != 0) ||
+                       (strcmp(g_base_cfg.token, g_cfg.token) != 0);
+        if (changed) {
+            g_cfg = g_base_cfg;
+            g_using_manual_token = true;
+            g_active_uid = (AccountUid){ { 0, 0 } };
+            g_token_obtained_ms = now;
+            g_cache.status.authenticated = 1;
+            g_cache.status.last_error = OPMSG_OK;
+            g_cache.status.pinned = 0;
+            opmsg_utf8_copy(
+                g_cache.status.active_nickname, sizeof(g_cache.status.active_nickname),
+                "Manual token", 12
+            );
+            opmsg_cache_clear_data(&g_cache);
+            g_ovln_seq = 1;
+            lg("loaded manual token override host=%s port=%u", g_cfg.host, (unsigned)g_cfg.port);
+        }
+        mutexUnlock(&g_lock);
+        memset(&g_base_cfg, 0, sizeof(g_base_cfg));
+        g_force_reauth = false;
+        g_auth_fail_count = 0;
+        g_auth_retry_after_ms = 0;
+        return true;
+    }
+
+    /* Leaving manual override mode clears the previous manual session cleanly. */
+    mutexLock(&g_lock);
+    bool was_manual = g_using_manual_token;
+    if (was_manual) {
+        g_using_manual_token = false;
+        g_active_uid = (AccountUid){ { 0, 0 } };
+        g_cache.status.authenticated = 0;
+        g_cache.status.active_nickname[0] = '\0';
+        memset(g_cfg.token, 0, sizeof(g_cfg.token));
+        opmsg_cache_clear_data(&g_cache);
+        lg("manual token removed; switching to acc:u1 auto-login");
+    }
+    bool was_authed = (g_cache.status.authenticated != 0);
+    AccountUid prev_uid = g_active_uid;
+    char prev_url[OPMSG_URL_MAX];
+    memcpy(prev_url, g_cfg.base_url, sizeof(prev_url));
+    u64 obtained = g_token_obtained_ms;
+    mutexUnlock(&g_lock);
+
+    if (!ensure_acc_init()) {
+        mutexLock(&g_lock);
+        g_cache.status.authenticated = 0;
+        g_cache.status.last_error = OPMSG_ERR_NOT_AUTHENTICATED;
+        g_cache.status.profile_count = 0;
+        g_cache.status.active_nickname[0] = '\0';
+        mutexUnlock(&g_lock);
+        memset(&g_base_cfg, 0, sizeof(g_base_cfg));
+        return false;
+    }
+
+    AccountUid target_uid = { { 0, 0 } };
+    char target_nick[OPMSG_NICKNAME_MAX];
+    bool found_target = refresh_profiles(false, &target_uid, target_nick);
+
+    if (!found_target) {
+        mutexLock(&g_lock);
+        if (was_authed || accountUidIsValid(&prev_uid)) {
+            memset(g_cfg.token, 0, sizeof(g_cfg.token));
+            g_active_uid = (AccountUid){ { 0, 0 } };
+            g_cache.status.authenticated = 0;
+            opmsg_cache_clear_data(&g_cache);
+            lg("no linked target profile; clearing session");
+        }
+        g_cache.status.last_error = OPMSG_ERR_NOT_AUTHENTICATED;
+        mutexUnlock(&g_lock);
+        memset(&g_base_cfg, 0, sizeof(g_base_cfg));
+        return false;
+    }
+
+    bool uid_changed = !uid_eq(target_uid, prev_uid);
+    bool url_changed = (strcmp(g_base_cfg.base_url, prev_url) != 0);
+    bool token_expired = was_authed && (now >= obtained) && ((now - obtained) >= TOKEN_REFRESH_MS);
+    bool need_exchange = !was_authed || uid_changed || url_changed || token_expired || g_force_reauth;
+
+    if (!need_exchange) {
+        memset(&g_base_cfg, 0, sizeof(g_base_cfg));
+        return true;
+    }
+
+    if (uid_changed || url_changed) {
+        mutexLock(&g_lock);
+        memset(g_cfg.token, 0, sizeof(g_cfg.token));
+        g_active_uid = (AccountUid){ { 0, 0 } };
+        g_cache.status.authenticated = 0;
+        g_cache.status.last_error = OPMSG_ERR_NOT_AUTHENTICATED;
+        opmsg_cache_clear_data(&g_cache);
+        g_ovln_seq = 1;
+        mutexUnlock(&g_lock);
+        was_authed = false;
+        g_auth_fail_count = 0;
+        g_auth_retry_after_ms = 0;
+        if (uid_changed && accountUidIsValid(&prev_uid)) {
+            lg("switching active profile to %s", target_nick);
+        }
+    }
+
+    if (!is_network_connected()) {
+        mutexLock(&g_lock);
+        g_cache.status.connected = 0;
+        g_cache.status.last_error = OPMSG_ERR_OFFLINE;
+        mutexUnlock(&g_lock);
+        opmsg_http_exit();
+        memset(&g_base_cfg, 0, sizeof(g_base_cfg));
+        return was_authed;
+    }
+
+    if (!immediate_retry && now < g_auth_retry_after_ms) {
+        memset(&g_base_cfg, 0, sizeof(g_base_cfg));
+        return was_authed;
+    }
+
+    bool ok = exchange_device_token(&g_base_cfg, target_uid, target_nick, !was_authed || uid_changed || url_changed, now);
+    memset(&g_base_cfg, 0, sizeof(g_base_cfg));
+    if (!ok && !was_authed) {
+        mutexLock(&g_lock);
+        g_cache.status.authenticated = 0;
+        g_cache.status.last_error = OPMSG_ERR_NOT_AUTHENTICATED;
+        mutexUnlock(&g_lock);
+        return false;
+    }
+    return ok || was_authed;
 }
 
 /* ---- Backend sync helpers (poller thread only) ----------------------------------------- */
@@ -251,11 +748,24 @@ static uint32_t map_http_error(OpmsgHttpResult hr) {
 
 static bool handle_auth_status(int status) {
     if (status == 401 || status == 403) {
+        u64 now = now_ms();
         mutexLock(&g_lock);
+        bool manual = g_using_manual_token;
+        u64 age = (now >= g_token_obtained_ms) ? (now - g_token_obtained_ms) : 0;
         g_cache.status.authenticated = 0;
         g_cache.status.last_error = OPMSG_ERR_NOT_AUTHENTICATED;
+        memset(g_cfg.token, 0, sizeof(g_cfg.token));
         mutexUnlock(&g_lock);
         opmsg_http_exit();
+        if (!manual) {
+            g_force_reauth = true;
+            if (status == 401 && age > 60000ULL) {
+                g_auth_fail_count = 0;
+                g_auth_retry_after_ms = 0;
+            } else {
+                record_auth_failure(now);
+            }
+        }
         lg("server rejected token with HTTP %d", status);
         return false;
     }
@@ -265,7 +775,7 @@ static bool handle_auth_status(int status) {
 static bool fetch_conversations(const OpmsgConfig *cfg) {
     OpmsgHttpResponse resp;
     OpmsgHttpResult hr = opmsg_http_request(
-        cfg, "GET", "/_openpak/chat/conversations", NULL, 0, NULL, 10000, NULL, &resp
+        cfg, "GET", "/_openpak/chat/conversations", NULL, 0, NULL, NULL, 10000, NULL, &resp
     );
     if (hr != OPMSG_HTTP_OK) {
         mutexLock(&g_lock);
@@ -306,7 +816,7 @@ static bool fetch_messages(const OpmsgConfig *cfg, const char *peer_id) {
     if (n <= 0 || (size_t)n >= sizeof(path)) return false;
 
     OpmsgHttpResponse resp;
-    OpmsgHttpResult hr = opmsg_http_request(cfg, "GET", path, NULL, 0, NULL, 10000, NULL, &resp);
+    OpmsgHttpResult hr = opmsg_http_request(cfg, "GET", path, NULL, 0, NULL, NULL, 10000, NULL, &resp);
     if (hr != OPMSG_HTTP_OK) {
         mutexLock(&g_lock);
         g_cache.status.last_error = map_http_error(hr);
@@ -360,7 +870,7 @@ static void drain_send_queue(const OpmsgConfig *cfg) {
 
         OpmsgHttpResponse resp;
         OpmsgHttpResult hr = opmsg_http_request(
-            cfg, "POST", path, body_json, jlen, idemp, 10000, NULL, &resp
+            cfg, "POST", path, body_json, jlen, idemp, NULL, 10000, NULL, &resp
         );
         if (hr != OPMSG_HTTP_OK) {
             mutexLock(&g_lock);
@@ -410,7 +920,7 @@ static OpmsgHttpResult poll_events(const OpmsgConfig *cfg, bool seed_only, bool 
     uint32_t timeout_ms = seed_only ? 10000U : 25000U;
     OpmsgHttpResponse resp;
     OpmsgHttpResult hr = opmsg_http_request(
-        cfg, "GET", path, NULL, 0, NULL, timeout_ms, seed_only ? NULL : &g_wake_poller, &resp
+        cfg, "GET", path, NULL, 0, NULL, NULL, timeout_ms, seed_only ? NULL : &g_wake_poller, &resp
     );
     if (hr != OPMSG_HTTP_OK) {
         return hr;
@@ -501,14 +1011,6 @@ static OpmsgHttpResult poll_events(const OpmsgConfig *cfg, bool seed_only, bool 
     return OPMSG_HTTP_OK;
 }
 
-static bool is_network_connected(void) {
-    NifmInternetConnectionType type = 0;
-    NifmInternetConnectionStatus status = 0;
-    u32 strength = 0;
-    Result rc = nifmGetInternetConnectionStatus(&type, &strength, &status);
-    return R_SUCCEEDED(rc) && status == NifmInternetConnectionStatus_Connected;
-}
-
 static void poller_thread_main(void *arg) {
     (void)arg;
     lg("openpak-msgd poller started (tid 01FE000000000F01)");
@@ -522,7 +1024,7 @@ static void poller_thread_main(void *arg) {
         }
     }
 
-    u64 last_token_check = 0;
+    u64 last_profile_check = 0;
 
     while (g_running) {
         g_wake_poller = false;
@@ -531,17 +1033,32 @@ static void poller_thread_main(void *arg) {
         u64 now = now_ms();
         mutexLock(&g_lock);
         bool authed = g_cache.status.authenticated != 0;
+        bool manual = g_using_manual_token;
+        u64 obtained = g_token_obtained_ms;
+        bool profile_changed = g_profile_changed;
+        g_profile_changed = false;
         mutexUnlock(&g_lock);
 
-        if (!authed || g_refresh_requested || (now - last_token_check) >= TOKEN_RECHECK_MS) {
-            authed = reload_token_config();
-            last_token_check = now;
+        bool token_due = authed && !manual && (now >= obtained) && ((now - obtained) >= TOKEN_REFRESH_MS);
+        bool need_check = !authed || profile_changed || g_refresh_requested || g_force_reauth ||
+                          token_due || (now - last_profile_check) >= PROFILE_CHECK_MS;
+        if (need_check) {
+            authed = sync_auth_and_profile(profile_changed || g_refresh_requested);
+            last_profile_check = now_ms();
         }
 
         if (!authed) {
             g_refresh_requested = false;
             opmsg_http_exit();
-            sleep_interruptible_ms(TOKEN_RECHECK_MS);
+            u64 cur = now_ms();
+            u64 wait_ms = PROFILE_CHECK_MS;
+            if (!is_network_connected()) {
+                wait_ms = OFFLINE_RETRY_MS;
+            } else if (g_auth_retry_after_ms > cur) {
+                wait_ms = g_auth_retry_after_ms - cur;
+                if (wait_ms > AUTH_BACKOFF_MAX_MS) wait_ms = AUTH_BACKOFF_MAX_MS;
+            }
+            sleep_interruptible_ms(wait_ms);
             continue;
         }
 
@@ -557,7 +1074,7 @@ static void poller_thread_main(void *arg) {
 
         mutexLock(&g_lock);
         g_cache.status.connected = 1;
-        OpmsgConfig cfg = g_cfg;
+        g_poll_cfg = g_cfg;
         bool seeded = g_cache.seeded;
         mutexUnlock(&g_lock);
 
@@ -565,19 +1082,20 @@ static void poller_thread_main(void *arg) {
             mutexLock(&g_lock);
             g_cache.status.last_error = OPMSG_ERR_NETWORK;
             mutexUnlock(&g_lock);
-            memset(&cfg, 0, sizeof(cfg));
+            memset(&g_poll_cfg, 0, sizeof(g_poll_cfg));
             sleep_interruptible_ms(ERROR_RETRY_MS);
             continue;
         }
 
-        drain_send_queue(&cfg);
+        drain_send_queue(&g_poll_cfg);
 
         if (!seeded) {
-            OpmsgHttpResult hr = poll_events(&cfg, true, NULL);
+            OpmsgHttpResult hr = poll_events(&g_poll_cfg, true, NULL);
             if (hr == OPMSG_HTTP_OK) {
-                fetch_conversations(&cfg);
+                g_refresh_requested = false;
+                fetch_conversations(&g_poll_cfg);
             } else {
-                memset(&cfg, 0, sizeof(cfg));
+                memset(&g_poll_cfg, 0, sizeof(g_poll_cfg));
                 sleep_interruptible_ms(ERROR_RETRY_MS);
                 continue;
             }
@@ -585,7 +1103,7 @@ static void poller_thread_main(void *arg) {
 
         if (g_refresh_requested) {
             g_refresh_requested = false;
-            fetch_conversations(&cfg);
+            fetch_conversations(&g_poll_cfg);
         }
 
         char req_peer[OPMSG_PEER_ID_MAX];
@@ -595,22 +1113,23 @@ static void poller_thread_main(void *arg) {
         mutexUnlock(&g_lock);
 
         if (req_peer[0] != '\0') {
-            fetch_messages(&cfg, req_peer);
+            fetch_messages(&g_poll_cfg, req_peer);
         }
 
         mutexLock(&g_lock);
-        bool more_work = (g_cache.send_count > 0) || (g_cache.requested_peer[0] != '\0') || !g_cache.status.authenticated;
+        bool more_work = (g_cache.send_count > 0) || (g_cache.requested_peer[0] != '\0') ||
+                         !g_cache.status.authenticated || g_profile_changed;
         mutexUnlock(&g_lock);
 
         if (more_work || g_wake_poller || g_refresh_requested) {
-            memset(&cfg, 0, sizeof(cfg));
+            memset(&g_poll_cfg, 0, sizeof(g_poll_cfg));
             continue;
         }
 
         bool any_new = false;
-        OpmsgHttpResult hr = poll_events(&cfg, false, &any_new);
+        OpmsgHttpResult hr = poll_events(&g_poll_cfg, false, &any_new);
         if (hr == OPMSG_HTTP_OK && any_new) {
-            fetch_conversations(&cfg);
+            fetch_conversations(&g_poll_cfg);
         } else if (hr == OPMSG_HTTP_TIMEOUT) {
             sleep_interruptible_ms(1000);
         } else if (hr != OPMSG_HTTP_OK && hr != OPMSG_HTTP_CANCELLED) {
@@ -622,12 +1141,13 @@ static void poller_thread_main(void *arg) {
             sleep_interruptible_ms(ERROR_RETRY_MS);
         }
 
-        memset(&cfg, 0, sizeof(cfg));
+        memset(&g_poll_cfg, 0, sizeof(g_poll_cfg));
     }
 
     opmsg_http_exit();
     if (g_ovln_ok) ovlnsndCloseSender(&g_ovln_sender);
     if (g_ovln_inited) ovlnsndExit();
+    if (g_acc_inited) accountExit();
     if (nifm_ok) nifmExit();
 }
 
@@ -813,6 +1333,54 @@ static bool handle_ipc_message(void *tls) {
             return true;
         }
 
+        case OPMSG_CMD_LIST_PROFILES: {
+            if (req.meta.num_recv_buffers < 1) {
+                write_cmif_reply(tls, MAKERESULT(Module_Libnx, LibnxError_BadInput), NULL, 0);
+                return true;
+            }
+            void *dst = hipcGetBufferAddress(&req.data.recv_buffers[0]);
+            size_t dst_sz = hipcGetBufferSize(&req.data.recv_buffers[0]);
+            uint32_t cap = (uint32_t)(dst_sz / sizeof(OpmsgProfile));
+            uint32_t count = 0;
+
+            mutexLock(&g_lock);
+            count = g_profile_count < cap ? g_profile_count : cap;
+            if (dst && count > 0) {
+                memcpy(dst, g_profiles, (size_t)count * sizeof(OpmsgProfile));
+            }
+            mutexUnlock(&g_lock);
+
+            write_cmif_reply(tls, 0, &count, sizeof(count));
+            return true;
+        }
+
+        case OPMSG_CMD_SELECT_PROFILE: {
+            if (in_avail < sizeof(OpmsgProfileUid)) {
+                write_cmif_reply(tls, MAKERESULT(Module_Libnx, LibnxError_BadInput), NULL, 0);
+                return true;
+            }
+            OpmsgProfileUid in_uid;
+            memcpy(&in_uid, in_data, sizeof(in_uid));
+
+            mutexLock(&g_lock);
+            if (in_uid.uid[0] == 0 && in_uid.uid[1] == 0) {
+                g_pinned = false;
+                g_pinned_uid = (AccountUid){ { 0, 0 } };
+                g_cache.status.pinned = 0;
+            } else {
+                g_pinned = true;
+                g_pinned_uid.uid[0] = in_uid.uid[0];
+                g_pinned_uid.uid[1] = in_uid.uid[1];
+                g_cache.status.pinned = 1;
+            }
+            g_profile_changed = true;
+            mutexUnlock(&g_lock);
+
+            wake_poller(true);
+            write_cmif_reply(tls, 0, NULL, 0);
+            return true;
+        }
+
         default:
             write_cmif_reply(tls, MAKERESULT(Module_Libnx, LibnxError_NotFound), NULL, 0);
             return true;
@@ -833,6 +1401,7 @@ int main(int argc, char **argv) {
 
     mutexInit(&g_lock);
     opmsg_cache_init(&g_cache);
+    opmsg_config_set_default(&g_cfg);
     ueventCreate(&g_wake_event, false);
 
     Handle port_h = INVALID_HANDLE;

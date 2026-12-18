@@ -400,8 +400,10 @@ static bool j_read_hex4(JsonCur *c, uint32_t *out) {
 /*
  * Reads a JSON string into dst (UTF-8 safe truncation to dst_cap - 1).
  * If dst is NULL or dst_cap == 0, validates and skips the string without storing.
+ * If out_truncated is non-NULL, sets it to true when the decoded string did not fit in dst_cap - 1.
  */
-static bool j_read_string(JsonCur *c, char *dst, size_t dst_cap) {
+static bool j_read_string_ex(JsonCur *c, char *dst, size_t dst_cap, bool *out_truncated) {
+    if (out_truncated) *out_truncated = false;
     if (!j_expect(c, '"')) return false;
     size_t out_pos = 0;
     if (dst && dst_cap > 0) dst[0] = '\0';
@@ -411,6 +413,7 @@ static bool j_read_string(JsonCur *c, char *dst, size_t dst_cap) {
         unsigned char ch = (unsigned char)c->s[c->pos++];
         if (ch == '"') {
             if (dst && dst_cap > 0) dst[out_pos] = '\0';
+            if (out_truncated) *out_truncated = truncated;
             return true;
         }
         if (ch < 0x20U) return false;
@@ -478,6 +481,10 @@ static bool j_read_string(JsonCur *c, char *dst, size_t dst_cap) {
         }
     }
     return false;
+}
+
+static bool j_read_string(JsonCur *c, char *dst, size_t dst_cap) {
+    return j_read_string_ex(c, dst, dst_cap, NULL);
 }
 
 static bool j_read_number_token(JsonCur *c, char *buf, size_t cap) {
@@ -605,7 +612,14 @@ static bool j_read_u64_flex(JsonCur *c, uint64_t *out) {
 
 /* ---- Config & quick replies ------------------------------------------------------------ */
 
-bool opmsg_parse_token_json(const char *json, size_t len, OpmsgConfig *out) {
+void opmsg_config_set_default(OpmsgConfig *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    opmsg_utf8_copy(out->base_url, sizeof(out->base_url), OPMSG_DEFAULT_BASE_URL, strlen(OPMSG_DEFAULT_BASE_URL));
+    opmsg_parse_url(out->base_url, out->host, sizeof(out->host), &out->port, out->base_path, sizeof(out->base_path));
+}
+
+bool opmsg_parse_config_json(const char *json, size_t len, OpmsgConfig *out) {
     if (!json || !out) return false;
     memset(out, 0, sizeof(*out));
     opmsg_utf8_copy(out->base_url, sizeof(out->base_url), OPMSG_DEFAULT_BASE_URL, strlen(OPMSG_DEFAULT_BASE_URL));
@@ -624,7 +638,18 @@ bool opmsg_parse_token_json(const char *json, size_t len, OpmsgConfig *out) {
                     opmsg_utf8_copy(out->base_url, sizeof(out->base_url), tmp, strlen(tmp));
                 }
             } else if (strcmp(key, "token") == 0) {
-                if (!j_read_string_or_scalar(&c, out->token, sizeof(out->token))) return false;
+                char vch = 0;
+                if (!j_peek(&c, &vch)) return false;
+                if (vch == 'n') {
+                    out->token[0] = '\0';
+                    if (!j_skip_value(&c)) return false;
+                } else {
+                    bool truncated = false;
+                    if (!j_read_string_ex(&c, out->token, sizeof(out->token), &truncated) || truncated) {
+                        memset(out, 0, sizeof(*out));
+                        return false;
+                    }
+                }
             } else {
                 if (!j_skip_value(&c)) return false;
             }
@@ -633,12 +658,66 @@ bool opmsg_parse_token_json(const char *json, size_t len, OpmsgConfig *out) {
         }
     }
 
+    if (!opmsg_parse_url(out->base_url, out->host, sizeof(out->host), &out->port, out->base_path, sizeof(out->base_path))) {
+        memset(out, 0, sizeof(*out));
+        return false;
+    }
+    return true;
+}
+
+bool opmsg_parse_token_json(const char *json, size_t len, OpmsgConfig *out) {
+    if (!opmsg_parse_config_json(json, len, out)) return false;
     if (out->token[0] == '\0') {
         memset(out, 0, sizeof(*out));
         return false;
     }
-    if (!opmsg_parse_url(out->base_url, out->host, sizeof(out->host), &out->port, out->base_path, sizeof(out->base_path))) {
-        memset(out, 0, sizeof(*out));
+    return true;
+}
+
+bool opmsg_parse_device_token_json(const char *json, size_t len, char *out_token, size_t out_cap) {
+    if (!out_token || out_cap < 2) return false;
+    out_token[0] = '\0';
+    if (!json || len == 0) return false;
+
+    JsonCur c = { json, len, 0, 0 };
+    if (!j_expect(&c, '{')) return false;
+    if (!j_expect(&c, '}')) {
+        for (;;) {
+            char key[32] = {0};
+            if (!j_read_string(&c, key, sizeof(key))) {
+                memset(out_token, 0, out_cap);
+                return false;
+            }
+            if (!j_expect(&c, ':')) {
+                memset(out_token, 0, out_cap);
+                return false;
+            }
+            if (strcmp(key, "token") == 0) {
+                char vch = 0;
+                if (!j_peek(&c, &vch) || vch != '"') {
+                    memset(out_token, 0, out_cap);
+                    return false;
+                }
+                bool truncated = false;
+                if (!j_read_string_ex(&c, out_token, out_cap, &truncated) || truncated) {
+                    memset(out_token, 0, out_cap);
+                    return false;
+                }
+            } else {
+                if (!j_skip_value(&c)) {
+                    memset(out_token, 0, out_cap);
+                    return false;
+                }
+            }
+            if (j_expect(&c, '}')) break;
+            if (!j_expect(&c, ',')) {
+                memset(out_token, 0, out_cap);
+                return false;
+            }
+        }
+    }
+
+    if (out_token[0] == '\0') {
         return false;
     }
     return true;
@@ -1068,11 +1147,18 @@ void opmsg_cache_clear_data(OpmsgCache *c) {
     uint32_t connected = c->status.connected;
     uint32_t auth = c->status.authenticated;
     uint32_t err = c->status.last_error;
+    char     active_nickname[OPMSG_NICKNAME_MAX];
+    memcpy(active_nickname, c->status.active_nickname, sizeof(active_nickname));
+    uint32_t profile_count = c->status.profile_count;
+    uint32_t pinned = c->status.pinned;
     uint64_t seq = c->next_idemp_seq;
     memset(c, 0, sizeof(*c));
     c->status.connected = connected;
     c->status.authenticated = auth;
     c->status.last_error = err;
+    memcpy(c->status.active_nickname, active_nickname, sizeof(active_nickname));
+    c->status.profile_count = profile_count;
+    c->status.pinned = pinned;
     c->next_idemp_seq = seq ? seq : 1;
 }
 

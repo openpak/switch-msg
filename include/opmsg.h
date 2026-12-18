@@ -25,6 +25,8 @@ extern "C" {
 #define OPMSG_OVERLAY_INPUT_MAX  160
 #define OPMSG_QUICK_REPLY_COUNT  12
 #define OPMSG_QUICK_REPLY_MAX    64
+#define OPMSG_MAX_PROFILES       8
+#define OPMSG_NICKNAME_MAX       40
 
 /* Native HOS overlayDisp (010000000000100C) notification payload layout. */
 #define OPMSG_OVLN_SOURCE        "overlay"
@@ -44,7 +46,9 @@ typedef enum OpmsgCommand {
     OPMSG_CMD_LIST_MESSAGES      = 2, /* in: char peer_id[64], out: u32 count, HipcMapAlias Out OpmsgMessage[16] */
     OPMSG_CMD_SEND_MESSAGE       = 3, /* in: char peer_id[64], HipcMapAlias In char body[512], out: u32 result_code */
     OPMSG_CMD_MARK_READ          = 4, /* in: char peer_id[64] */
-    OPMSG_CMD_REFRESH_NOW        = 5  /* signals poller thread to wake immediately */
+    OPMSG_CMD_REFRESH_NOW        = 5, /* signals poller thread to wake immediately */
+    OPMSG_CMD_LIST_PROFILES      = 6, /* out: u32 count, HipcMapAlias Out OpmsgProfile[8] */
+    OPMSG_CMD_SELECT_PROFILE     = 7  /* in: uint64_t uid[2] ({0,0} = Auto follow last opened user) */
 } OpmsgCommand;
 
 /* Result/status codes returned in OpmsgStatus.last_error and SendMessage. */
@@ -71,7 +75,18 @@ typedef struct OpmsgStatus {
     uint32_t unread_count;
     uint32_t last_error;
     char     latest_id[OPMSG_ID_MAX];
+    char     active_nickname[OPMSG_NICKNAME_MAX];
+    uint32_t profile_count;
+    uint32_t pinned;
 } OpmsgStatus;
+
+typedef struct OpmsgProfile {
+    uint64_t uid[2];
+    uint64_t nsa_id;
+    char     nickname[OPMSG_NICKNAME_MAX];
+    uint32_t active;
+    uint32_t linked;
+} OpmsgProfile;
 
 typedef struct OpmsgConversation {
     char     peer_id[OPMSG_PEER_ID_MAX];
@@ -96,17 +111,29 @@ typedef struct OpmsgPeerId {
     char peer_id[OPMSG_PEER_ID_MAX];
 } OpmsgPeerId;
 
+/* Fixed-size inline input wrapper for AccountUid arguments. */
+typedef struct OpmsgProfileUid {
+    uint64_t uid[2];
+} OpmsgProfileUid;
+
 #ifdef __cplusplus
 #define OPMSG_STATIC_ASSERT static_assert
 #else
 #define OPMSG_STATIC_ASSERT _Static_assert
 #endif
 
-OPMSG_STATIC_ASSERT(sizeof(OpmsgStatus) == 80, "OpmsgStatus size mismatch");
+OPMSG_STATIC_ASSERT(sizeof(OpmsgStatus) == 128, "OpmsgStatus size mismatch");
+OPMSG_STATIC_ASSERT(offsetof(OpmsgStatus, active_nickname) == 80, "OpmsgStatus.active_nickname offset mismatch");
+OPMSG_STATIC_ASSERT(offsetof(OpmsgStatus, profile_count) == 120, "OpmsgStatus.profile_count offset mismatch");
+OPMSG_STATIC_ASSERT(sizeof(OpmsgProfile) == 72, "OpmsgProfile size mismatch");
+OPMSG_STATIC_ASSERT(offsetof(OpmsgProfile, nsa_id) == 16, "OpmsgProfile.nsa_id offset mismatch");
+OPMSG_STATIC_ASSERT(offsetof(OpmsgProfile, nickname) == 24, "OpmsgProfile.nickname offset mismatch");
+OPMSG_STATIC_ASSERT(offsetof(OpmsgProfile, active) == 64, "OpmsgProfile.active offset mismatch");
 OPMSG_STATIC_ASSERT(sizeof(OpmsgConversation) == 280, "OpmsgConversation size mismatch");
 OPMSG_STATIC_ASSERT(offsetof(OpmsgConversation, nsa_id) == 128, "OpmsgConversation.nsa_id offset mismatch");
 OPMSG_STATIC_ASSERT(sizeof(OpmsgMessage) == 368, "OpmsgMessage size mismatch");
 OPMSG_STATIC_ASSERT(sizeof(OpmsgPeerId) == 64, "OpmsgPeerId size mismatch");
+OPMSG_STATIC_ASSERT(sizeof(OpmsgProfileUid) == 16, "OpmsgProfileUid size mismatch");
 
 #ifdef __cplusplus
 }

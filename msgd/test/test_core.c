@@ -22,11 +22,24 @@ static uint64_t read_le64(const uint8_t *p) {
 }
 
 static void test_struct_layouts(void) {
-    assert(sizeof(OpmsgStatus) == 80);
+    assert(OPMSG_MAX_PROFILES == 8);
+    assert(OPMSG_NICKNAME_MAX == 40);
+    assert(OPMSG_TOKEN_MAX == 4096);
+    assert(sizeof(OpmsgStatus) == 128);
+    assert(offsetof(OpmsgStatus, active_nickname) == 80);
+    assert(offsetof(OpmsgStatus, profile_count) == 120);
+    assert(offsetof(OpmsgStatus, pinned) == 124);
+    assert(sizeof(OpmsgProfile) == 72);
+    assert(offsetof(OpmsgProfile, uid) == 0);
+    assert(offsetof(OpmsgProfile, nsa_id) == 16);
+    assert(offsetof(OpmsgProfile, nickname) == 24);
+    assert(offsetof(OpmsgProfile, active) == 64);
+    assert(offsetof(OpmsgProfile, linked) == 68);
     assert(sizeof(OpmsgConversation) == 280);
     assert(offsetof(OpmsgConversation, nsa_id) == 128);
     assert(sizeof(OpmsgMessage) == 368);
     assert(sizeof(OpmsgPeerId) == 64);
+    assert(sizeof(OpmsgProfileUid) == 16);
     assert(sizeof(OpmsgOvlnPayload) == 0x50);
     assert(OPMSG_OVLN_TAG == 10001U);
     assert(OPMSG_OVLN_DATA_SIZE == 0x50U);
@@ -172,11 +185,76 @@ static void test_token_and_url_parsing(void) {
     assert(strlen(cfg.token) == 1200);
     assert(strcmp(cfg.token, big_tok) == 0);
 
+    /* Config-only (base_url override with empty/missing/null token) */
+    opmsg_config_set_default(&cfg);
+    assert(strcmp(cfg.host, "lp1.nso.nintendo.net") == 0);
+    assert(cfg.port == 443);
+    assert(cfg.token[0] == '\0');
+
+    const char *j_staging = "{\"base_url\":\"https://staging.nso.nintendo.net:8443/v1/\",\"token\":\"\"}";
+    assert(opmsg_parse_config_json(j_staging, strlen(j_staging), &cfg));
+    assert(strcmp(cfg.host, "staging.nso.nintendo.net") == 0);
+    assert(cfg.port == 8443);
+    assert(strcmp(cfg.base_path, "/v1") == 0);
+    assert(cfg.token[0] == '\0');
+
+    const char *j_url_only = "{\"base_url\":\"https://staging.local\"}";
+    assert(opmsg_parse_config_json(j_url_only, strlen(j_url_only), &cfg));
+    assert(strcmp(cfg.host, "staging.local") == 0);
+    assert(cfg.token[0] == '\0');
+
+    const char *j_null_tok = "{\"base_url\":\"https://staging.local\",\"token\":null}";
+    assert(opmsg_parse_config_json(j_null_tok, strlen(j_null_tok), &cfg));
+    assert(cfg.token[0] == '\0');
+
+    assert(opmsg_parse_config_json("{}", 2, &cfg));
+    assert(strcmp(cfg.host, "lp1.nso.nintendo.net") == 0);
+    assert(cfg.token[0] == '\0');
+
     /* URL encode */
     char enc[64];
     assert(opmsg_url_encode("user-1_2.3~a/b c", enc, sizeof(enc)) > 0);
     assert(strcmp(enc, "user-1_2.3~a%2Fb%20c") == 0);
     assert(opmsg_url_encode("abcdef", enc, 4) == 0);
+}
+
+static void test_device_token_json(void) {
+    char tok[OPMSG_TOKEN_MAX];
+
+    const char *j1 =
+        "{\"token\":\"eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJhY2MxIn0.sig\","
+        "\"token_type\":\"Bearer\",\"scope\":\"chat:dm\","
+        "\"expires_at\":\"2026-12-19T12:00:00Z\",\"expires_in\":86400}";
+    assert(opmsg_parse_device_token_json(j1, strlen(j1), tok, sizeof(tok)));
+    assert(strcmp(tok, "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJhY2MxIn0.sig") == 0);
+
+    /* Large RS256 token (~3000 bytes) fits in OPMSG_TOKEN_MAX */
+    char big[3001];
+    memset(big, 'B', 3000);
+    big[40] = '.';
+    big[1500] = '.';
+    big[3000] = '\0';
+    char jbig[3200];
+    int jn = snprintf(jbig, sizeof(jbig), "{\"expires_in\":86400,\"token\":\"%s\"}", big);
+    assert(jn > 0);
+    assert(opmsg_parse_device_token_json(jbig, (size_t)jn, tok, sizeof(tok)));
+    assert(strlen(tok) == 3000);
+    assert(strcmp(tok, big) == 0);
+
+    /* Truncation rejected and buffer cleared */
+    char small[16];
+    assert(!opmsg_parse_device_token_json(j1, strlen(j1), small, sizeof(small)));
+    assert(small[0] == '\0');
+
+    /* Missing, empty, null, non-string, or malformed rejected */
+    assert(!opmsg_parse_device_token_json("{\"token_type\":\"Bearer\"}", 23, tok, sizeof(tok)));
+    assert(!opmsg_parse_device_token_json("{\"token\":\"\"}", 12, tok, sizeof(tok)));
+    assert(!opmsg_parse_device_token_json("{\"token\":null}", 14, tok, sizeof(tok)));
+    assert(!opmsg_parse_device_token_json("{\"token\":123}", 13, tok, sizeof(tok)));
+    assert(!opmsg_parse_device_token_json("{bad", 4, tok, sizeof(tok)));
+    assert(!opmsg_parse_device_token_json("", 0, tok, sizeof(tok)));
+    assert(!opmsg_parse_device_token_json(j1, strlen(j1), NULL, sizeof(tok)));
+    assert(!opmsg_parse_device_token_json(j1, strlen(j1), tok, 1));
 }
 
 static void test_http_response_parsing(void) {
@@ -435,6 +513,7 @@ int main(void) {
     RUN_TEST(test_utf8_copy_truncation);
     RUN_TEST(test_ovln_payload_packing);
     RUN_TEST(test_token_and_url_parsing);
+    RUN_TEST(test_device_token_json);
     RUN_TEST(test_http_response_parsing);
     RUN_TEST(test_quick_replies);
     RUN_TEST(test_conversations_json);

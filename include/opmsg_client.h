@@ -136,6 +136,43 @@ static inline Result opmsgRefreshNow(Service *s) {
     return serviceDispatch(s, OPMSG_CMD_REFRESH_NOW);
 }
 
+static inline Result opmsgListProfiles(
+    Service *s,
+    OpmsgProfile *out_profiles,
+    uint32_t max_profiles,
+    uint32_t *out_count
+) {
+    if (!s || !out_count || (max_profiles > 0 && !out_profiles)) {
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    }
+    if (max_profiles > OPMSG_MAX_PROFILES) {
+        max_profiles = OPMSG_MAX_PROFILES;
+    }
+    uint32_t count = 0;
+    Result rc = serviceDispatchOut(s, OPMSG_CMD_LIST_PROFILES, count,
+        .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_Out },
+        .buffers = { { out_profiles, (size_t)max_profiles * sizeof(OpmsgProfile) } },
+    );
+    if (R_SUCCEEDED(rc)) {
+        *out_count = count;
+    } else {
+        *out_count = 0;
+    }
+    return rc;
+}
+
+/* Selects a profile by uid[2]. Pass NULL or {0, 0} for Auto mode (follow last opened user). */
+static inline Result opmsgSelectProfile(Service *s, const uint64_t uid[2]) {
+    if (!s) return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    OpmsgProfileUid in_uid;
+    memset(&in_uid, 0, sizeof(in_uid));
+    if (uid) {
+        in_uid.uid[0] = uid[0];
+        in_uid.uid[1] = uid[1];
+    }
+    return serviceDispatchIn(s, OPMSG_CMD_SELECT_PROFILE, in_uid);
+}
+
 #ifdef __cplusplus
 }
 #endif

@@ -12,7 +12,7 @@ extern "C" {
 
 #define OPMSG_URL_MAX        256
 #define OPMSG_HOST_MAX       128
-#define OPMSG_TOKEN_MAX      2048
+#define OPMSG_TOKEN_MAX      4096
 #define OPMSG_MAX_EVENTS     16
 #define OPMSG_SEND_QUEUE_MAX 4
 #define OPMSG_DEFAULT_QR_N   6
@@ -89,8 +89,17 @@ bool opmsg_http_parse_response(
     char *decode_buf, size_t decode_cap
 );
 
+/* Initializes out with OPMSG_DEFAULT_BASE_URL and an empty token. */
+void opmsg_config_set_default(OpmsgConfig *out);
+
+/* Parses msg_token.json allowing an empty token (e.g. base_url-only staging override). */
+bool opmsg_parse_config_json(const char *json, size_t len, OpmsgConfig *out);
+
 /* Parses msg_token.json. Requires non-empty token; defaults base_url if omitted. */
 bool opmsg_parse_token_json(const char *json, size_t len, OpmsgConfig *out);
+
+/* Parses {"token":"<rs256-jwt>", ...} from POST /_openpak/chat/device-token. */
+bool opmsg_parse_device_token_json(const char *json, size_t len, char *out_token, size_t out_cap);
 
 /* Loads quick-reply presets (1 per line, trims whitespace, skips empty and '#' lines). */
 size_t opmsg_parse_quick_replies(

@@ -14,7 +14,7 @@
 	"filesystem_access":	{
 		"permissions":	"0xffffffffffffffff"
 	},
-	"service_access":	["sm:", "fsp-srv", "set:sys", "nifm:u", "sfdnsres", "bsd:u", "ssl", "ovln:snd"],
+	"service_access":	["sm:", "fsp-srv", "set:sys", "nifm:u", "sfdnsres", "bsd:u", "ssl", "ovln:snd", "acc:u1"],
 	"service_host":	["opmsg"],
 	"kernel_capabilities":	[{
 			"type":	"kernel_flags",

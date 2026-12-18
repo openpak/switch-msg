@@ -15,12 +15,14 @@ OpenPak's Nintendo Switch background messaging sysmodule, Tesla/Ultrahand compan
   - Long-polls `/_openpak/chat/events?after_id=<id>&timeout=20s` over `libnx` `ssl` + `bsd:u` (seeds `latest_id` with `timeout=0` on startup so old messages never fire stale toasts).
   - Emits native `overlayDisp` top-left notifications via `ovln:snd` (source `"overlay"`, tag `10001`, `0x50` bytes: NUL-terminated UTF-8 username in `0x00..0x3F`, little-endian `u64` `nsa_id` in `0x48..0x4F`, with an incrementing fallback counter when `nsa_id` is `0`). Message body text is never placed in toasts.
   - Serves the `"opmsg"` CMIF IPC service (up to 4 concurrent sessions) backed by an in-memory cache of up to 10 conversations and 16 messages per thread.
-  - Stays alive quietly in `authenticated=0` state when `msg_token.json` is absent and re-checks every 15 seconds. Raw tokens are never logged.
+  - Authenticates automatically via `acc:u1` (`AccountServiceType_System`): enumerates local profiles, checks BAAS link status, fetches the selected profile's `id_token`, and exchanges it at `POST /_openpak/chat/device-token` for a scoped `chat:dm` RS256 bearer token (refreshed every 12 hours or on HTTP `401`). Auto mode picks the sole linked profile or follows `accountGetLastOpenedUser()` when multiple linked profiles exist; clients may pin a specific profile via IPC.
+  - Supports an optional `msg_token.json` override (a non-empty `token` overrides `acc:u1` login; an empty/omitted `token` still allows overriding `base_url` for staging servers). Raw tokens are never logged.
 - **`openpak-msg.ovl` (`overlay/`):**
-  - Lightweight 3-screen `libtesla` overlay consuming `opmsg` IPC only (zero TLS/SSL or sockets):
-    1. **Inbox:** status/unread header (fails soft when `openpak-msgd` is not running or not signed in), up to 10 recent DMs, `X` refresh, `A` open, `B` exit.
+  - Lightweight 4-screen `libtesla` overlay consuming `opmsg` IPC only (zero TLS/SSL or sockets):
+    1. **Inbox:** active profile & status/unread header (fails soft when `openpak-msgd` is not running or not signed in), up to 10 recent DMs, `Profile` row, `X` refresh, `Y` switch profile, `A` open, `B` exit.
     2. **Thread:** last 16 messages, customizable quick-reply presets, and **Type reply...**.
     3. **Keyboard:** compact D-pad/stick and touch QWERTY keyboard (max 160 chars; `A` key, `B` backspace/cancel, `Y` space, `X` shift, `+` send, `L` cancel).
+    4. **Switch Profile:** choose **Auto (follow active user)** or pin any linked local profile.
 - **Shared IPC headers (`include/`):**
   - [`include/opmsg.h`](include/opmsg.h) — shared C/C++ command IDs, error codes, and fixed-size structs.
   - [`include/opmsg_client.h`](include/opmsg_client.h) — inline `libnx` `serviceDispatch*` client helpers shared by `openpak-msg.ovl` and the native Community applet.
@@ -29,7 +31,7 @@ OpenPak's Nintendo Switch background messaging sysmodule, Tesla/Ultrahand compan
 
 - `/atmosphere/contents/01FE000000000F01/exefs.nsp` — `openpak-msgd.nsp` (plus empty `flags/boot2.flag` when enabled).
 - `/switch/.overlays/openpak-msg.ovl` — companion overlay for Tesla / Ultrahand.
-- `/atmosphere/config/openpak/msg_token.json` — `{"base_url": "https://lp1.nso.nintendo.net", "token": "<scoped-dm-jwt>"}` (`base_url` defaults to `https://lp1.nso.nintendo.net` if omitted; never log or share this file).
+- `/atmosphere/config/openpak/msg_token.json` — optional override `{"base_url": "https://lp1.nso.nintendo.net", "token": "<scoped-dm-jwt>"}`. Omit `token` (or set it to `""`) to keep automatic `acc:u1` login while pointing `base_url` at a custom/staging server; `base_url` defaults to `https://lp1.nso.nintendo.net` if omitted. Never log or share this file.
 - `/atmosphere/config/openpak/quick_replies.txt` — optional quick-reply presets, one per line (max 12; blank lines and `#` comments ignored). Defaults: `In a match`, `One sec!`, `On my way!`, `Join my lobby`, `Can't right now`, `GG!`.
 
 ## Build

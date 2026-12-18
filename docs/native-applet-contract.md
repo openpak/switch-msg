@@ -47,22 +47,25 @@ Summary:
 
 | ID | Name | In | Out / Buffer |
 | --- | --- | --- | --- |
-| `0` | `GetStatus` | — | `out OpmsgStatus` (80 B) |
+| `0` | `GetStatus` | — | `out OpmsgStatus` (128 B) |
 | `1` | `ListConversations` | — | `out u32 count`, `HipcMapAlias Out OpmsgConversation[10]` (280 B each) |
 | `2` | `ListMessages` | `in char peer_id[64]` | `out u32 count`, `HipcMapAlias Out OpmsgMessage[16]` (368 B each) |
 | `3` | `SendMessage` | `in char peer_id[64]`, `HipcMapAlias In char body[512]` | `out u32 result_code` (`OpmsgError`) |
 | `4` | `MarkRead` | `in char peer_id[64]` | — |
 | `5` | `RefreshNow` | — | Wakes the background poller immediately |
+| `6` | `ListProfiles` | — | `out u32 count`, `HipcMapAlias Out OpmsgProfile[8]` (72 B each) |
+| `7` | `SelectProfile` | `in uint64_t uid[2]` | Pins a profile, or `{0, 0}` for Auto (follow `accountGetLastOpenedUser()`); wakes poller |
 
 Notes:
 
 - All strings are NUL-terminated UTF-8.
 - `ListMessages` returns up to 16 cached messages (oldest first). If the peer's thread is not yet cached, `openpak-msgd` returns `0` immediately and schedules an async fetch; poll again after ~500 ms–1 s.
 - `SendMessage` queues the HTTPS `POST` asynchronously and returns an `OpmsgError` code immediately (`OPMSG_OK` = `0`).
+- `OpmsgStatus` includes `active_nickname[40]`, `profile_count`, and `pinned` (`0` = Auto, `1` = pinned). By default `openpak-msgd` signs in automatically over `acc:u1` (exchanging the selected profile's BAAS `id_token` via `POST /_openpak/chat/device-token` and refreshing every 12 hours or on HTTP `401`). Switching profiles clears cached conversations, messages, and seen event IDs before re-seeding with `timeout=0`.
 
 ### Option B: Direct HTTPS (`/_openpak/chat/*`)
 
-Use `https://<env>.nso.nintendo.net` (default `https://lp1.nso.nintendo.net`) with `Authorization: Bearer <token>` (scoped RS256 DM-only JWT, ~1 KiB; never log it). The token file written for `openpak-msgd` lives at `/atmosphere/config/openpak/msg_token.json`:
+Use `https://<env>.nso.nintendo.net` (default `https://lp1.nso.nintendo.net`) with `Authorization: Bearer <token>` (scoped RS256 DM-only JWT, ~1 KiB; never log it). When using `openpak-msgd`, `/atmosphere/config/openpak/msg_token.json` is optional: a non-empty `token` overrides automatic `acc:u1` login, while an empty/omitted `token` lets you override `base_url` alone (e.g. for staging servers):
 
 ```json
 {
@@ -73,6 +76,7 @@ Use `https://<env>.nso.nintendo.net` (default `https://lp1.nso.nintendo.net`) wi
 
 Endpoints:
 
+- `POST /_openpak/chat/device-token` — accepts `Authorization: Bearer <baas-id-token>` and returns a 24h scoped RS256 `chat:dm` JWT: `{"token":"...","token_type":"Bearer","scope":"chat:dm","expires_at":"...","expires_in":86400}`.
 - `GET /_openpak/chat/conversations` — top-level JSON array:
   ```json
   [{"peer_id":"...","username":"...","nsa_id":42,"avatar_url":"...","unread":true,"last_message":"...","last_message_id":"...","last_sent_at":"..."}]

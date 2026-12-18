@@ -122,6 +122,175 @@ std::vector<std::string> loadQuickReplies() {
     return items;
 }
 
+/*
+ * libtesla's List::clear() defers clearing m_items until draw() and leaves
+ * queued m_itemsToAdd intact, so two rebuilds before a frame (e.g. createUI()
+ * followed by onShow() -> update()) duplicate every row. Clear queued entries
+ * immediately here and also free any unconsumed m_itemsToAdd on destruction.
+ */
+class SafeList : public tsl::elm::List {
+public:
+    ~SafeList() override {
+        for (auto &[idx, elem] : this->m_itemsToAdd) {
+            (void)idx;
+            delete elem;
+        }
+        this->m_itemsToAdd.clear();
+    }
+
+    void clearNow() {
+        for (auto &[idx, elem] : this->m_itemsToAdd) {
+            (void)idx;
+            delete elem;
+        }
+        this->m_itemsToAdd.clear();
+        this->m_itemsToRemove.clear();
+        this->m_clearList = true;
+    }
+};
+
+std::string formatProfileLabel(const OpmsgStatus &st) {
+    if (st.active_nickname[0] == '\0') {
+        return "Not signed in";
+    }
+    std::string nick = sanitizeSingleLine(st.active_nickname, 20);
+    if (nick.empty()) {
+        return "Not signed in";
+    }
+    if (std::strcmp(st.active_nickname, "Manual token") == 0) {
+        return nick;
+    }
+    return st.pinned ? nick : ("Auto: " + nick);
+}
+
+/* ---- Screen 4: Profile Switcher -------------------------------------------------------- */
+
+class ProfileGui : public tsl::Gui {
+public:
+    ProfileGui() = default;
+
+    virtual tsl::elm::Element *createUI() override {
+        m_frame = new tsl::elm::OverlayFrame("Switch Profile", "Select active account");
+        m_list = new SafeList();
+        populate();
+        m_frame->setContent(m_list);
+        return m_frame;
+    }
+
+private:
+    void selectUid(const uint64_t uid[2]) {
+        if (!g_opmsg_ready || !opmsgIsConnected(&g_opmsg)) {
+            m_frame->setSubtitle("openpak-msgd not running");
+            return;
+        }
+        Result rc = opmsgSelectProfile(&g_opmsg, uid);
+        if (R_FAILED(rc)) {
+            disconnectOpmsg();
+            m_frame->setSubtitle("IPC error");
+            return;
+        }
+        g_inbox_force_refresh = true;
+        tsl::goBack();
+    }
+
+    void populate() {
+        this->removeFocus();
+        m_list->clearNow();
+
+        tryConnectOpmsg();
+        if (!g_opmsg_ready || !opmsgIsConnected(&g_opmsg)) {
+            m_frame->setSubtitle("openpak-msgd not running");
+            m_list->addItem(new tsl::elm::ListItem("openpak-msgd not running", ""));
+            this->restoreFocus();
+            return;
+        }
+
+        OpmsgStatus st = {};
+        Result st_rc = opmsgGetStatus(&g_opmsg, &st);
+        if (R_FAILED(st_rc)) {
+            disconnectOpmsg();
+            m_frame->setSubtitle("IPC error");
+            m_list->addItem(new tsl::elm::ListItem("Failed to read status", ""));
+            this->restoreFocus();
+            return;
+        }
+
+        OpmsgProfile profiles[OPMSG_MAX_PROFILES] = {};
+        uint32_t count = 0;
+        Result rc = opmsgListProfiles(&g_opmsg, profiles, OPMSG_MAX_PROFILES, &count);
+        if (R_FAILED(rc)) {
+            disconnectOpmsg();
+            m_frame->setSubtitle("IPC error");
+            m_list->addItem(new tsl::elm::ListItem("Failed to list profiles", ""));
+            this->restoreFocus();
+            return;
+        }
+
+        bool isManual = (std::strcmp(st.active_nickname, "Manual token") == 0);
+        if (isManual) {
+            m_frame->setSubtitle("Using msg_token.json override");
+        } else {
+            m_frame->setSubtitle(formatProfileLabel(st));
+        }
+
+        m_list->addItem(new tsl::elm::CategoryHeader("Mode"));
+        auto *autoItem = new tsl::elm::ListItem(
+            "Auto (follow active user)",
+            (!st.pinned && !isManual) ? "\u2713" : ""
+        );
+        autoItem->setClickListener([this](u64 keys) {
+            if (keys & HidNpadButton_A) {
+                uint64_t zero[2] = { 0, 0 };
+                this->selectUid(zero);
+                return true;
+            }
+            return false;
+        });
+        m_list->addItem(autoItem);
+
+        m_list->addItem(new tsl::elm::CategoryHeader("Profiles"));
+        if (count == 0) {
+            m_list->addItem(new tsl::elm::ListItem("No local profiles found", ""));
+        } else {
+            for (uint32_t i = 0; i < count; i++) {
+                const OpmsgProfile &p = profiles[i];
+                std::string name = sanitizeSingleLine(
+                    p.nickname[0] ? p.nickname : "User", OPMSG_NICKNAME_MAX - 1
+                );
+                if (!p.linked) {
+                    auto *item = new tsl::elm::ListItem(name, "(unlinked)");
+                    item->setClickListener([this](u64 keys) {
+                        if (keys & HidNpadButton_A) {
+                            m_frame->setSubtitle("Profile is not linked");
+                            return true;
+                        }
+                        return false;
+                    });
+                    m_list->addItem(item);
+                } else {
+                    auto *item = new tsl::elm::ListItem(name, p.active ? "\u2713" : "");
+                    uint64_t u0 = p.uid[0];
+                    uint64_t u1 = p.uid[1];
+                    item->setClickListener([this, u0, u1](u64 keys) {
+                        if (keys & HidNpadButton_A) {
+                            uint64_t uid[2] = { u0, u1 };
+                            this->selectUid(uid);
+                            return true;
+                        }
+                        return false;
+                    });
+                    m_list->addItem(item);
+                }
+            }
+        }
+
+        this->restoreFocus();
+    }
+
+    tsl::elm::OverlayFrame *m_frame = nullptr;
+    SafeList               *m_list = nullptr;
+};
+
 /* ---- Screen 3: Compact QWERTY Keyboard ------------------------------------------------- */
 
 class KeyboardGui : public tsl::Gui {
@@ -446,7 +615,7 @@ public:
             sanitizeSingleLine(m_peerName.c_str(), 22),
             "X: Refresh"
         );
-        m_list = new tsl::elm::List();
+        m_list = new SafeList();
         m_presets = loadQuickReplies();
 
         if (g_opmsg_ready && opmsgIsConnected(&g_opmsg)) {
@@ -455,6 +624,7 @@ public:
         }
 
         reload(true);
+        g_thread_force_refresh = false;
         m_frame->setContent(m_list);
         return m_frame;
     }
@@ -466,9 +636,8 @@ public:
         }
         u64 now = nowNs();
         if (g_thread_force_refresh || (now - m_lastRefreshNs) >= kRefreshIntervalNs) {
-            bool force = g_thread_force_refresh;
             g_thread_force_refresh = false;
-            reload(force);
+            reload(false);
         }
     }
 
@@ -492,6 +661,13 @@ public:
             m_frame->setSubtitle("Refreshing...");
             reload(true);
             return true;
+        }
+        if (keysDown & HidNpadButton_Y) {
+            tryConnectOpmsg();
+            if (g_opmsg_ready) {
+                tsl::changeTo<ProfileGui>();
+                return true;
+            }
         }
         return false;
     }
@@ -551,7 +727,7 @@ private:
         }
 
         this->removeFocus();
-        m_list->clear();
+        m_list->clearNow();
 
         if (!connected) {
             m_frame->setSubtitle("openpak-msgd not running");
@@ -603,7 +779,7 @@ private:
     std::string m_peerName;
     std::vector<std::string> m_presets;
     tsl::elm::OverlayFrame *m_frame = nullptr;
-    tsl::elm::List         *m_list = nullptr;
+    SafeList               *m_list = nullptr;
 
     OpmsgMessage m_lastMsgs[OPMSG_MAX_MESSAGES] = {};
     uint32_t     m_lastCount = 0;
@@ -620,8 +796,9 @@ public:
 
     virtual tsl::elm::Element *createUI() override {
         m_frame = new tsl::elm::OverlayFrame(kOverlayTitle, "v0.1.0");
-        m_list = new tsl::elm::List();
+        m_list = new SafeList();
         reload(true);
+        g_inbox_force_refresh = false;
         m_frame->setContent(m_list);
         return m_frame;
     }
@@ -629,9 +806,8 @@ public:
     virtual void update() override {
         u64 now = nowNs();
         if (g_inbox_force_refresh || (now - m_lastRefreshNs) >= kRefreshIntervalNs) {
-            bool force = g_inbox_force_refresh;
             g_inbox_force_refresh = false;
-            reload(force);
+            reload(false);
         }
     }
 
@@ -655,6 +831,13 @@ public:
             m_frame->setSubtitle("Refreshing...");
             reload(true);
             return true;
+        }
+        if (keysDown & HidNpadButton_Y) {
+            tryConnectOpmsg();
+            if (g_opmsg_ready) {
+                tsl::changeTo<ProfileGui>();
+                return true;
+            }
         }
         return false;
     }
@@ -698,7 +881,7 @@ private:
         }
 
         this->removeFocus();
-        m_list->clear();
+        m_list->clearNow();
 
         if (!svcUp) {
             m_frame->setSubtitle("openpak-msgd not running");
@@ -709,22 +892,47 @@ private:
             return;
         }
 
+        std::string profLabel = formatProfileLabel(st);
+        auto addProfileRow = [this, &profLabel]() {
+            m_list->addItem(new tsl::elm::CategoryHeader("Account"));
+            auto *profItem = new tsl::elm::ListItem("Profile", profLabel + "  \uE14B");
+            profItem->setClickListener([](u64 keys) {
+                if (keys & HidNpadButton_A) {
+                    tsl::changeTo<ProfileGui>();
+                    return true;
+                }
+                return false;
+            });
+            m_list->addItem(profItem);
+        };
+
         if (!st.authenticated) {
-            m_frame->setSubtitle("Not signed in");
+            if (st.active_nickname[0] != '\0') {
+                const char *state = (st.last_error == OPMSG_ERR_OFFLINE) ? "Offline" : "Not signed in";
+                m_frame->setSubtitle(profLabel + "  •  " + state);
+            } else {
+                m_frame->setSubtitle("Not signed in");
+            }
             m_list->addItem(new tsl::elm::CategoryHeader("Status"));
-            m_list->addItem(new tsl::elm::ListItem("Not signed in", ""));
-            m_list->addItem(new tsl::elm::ListItem("Open Community to link DMs", ""));
+            if (st.last_error == OPMSG_ERR_OFFLINE && st.active_nickname[0] != '\0') {
+                m_list->addItem(new tsl::elm::ListItem("Offline", ""));
+                m_list->addItem(new tsl::elm::ListItem("Connect to sign in", ""));
+            } else {
+                m_list->addItem(new tsl::elm::ListItem("Not signed in", ""));
+                m_list->addItem(new tsl::elm::ListItem("Link an account or press Y", ""));
+            }
+            addProfileRow();
             this->restoreFocus();
             return;
         }
 
-        char sub[64];
+        std::string sub;
         if (!st.connected) {
-            std::snprintf(sub, sizeof(sub), "Offline  •  X: Refresh");
+            sub = profLabel + "  •  Offline";
         } else if (st.unread_count > 0) {
-            std::snprintf(sub, sizeof(sub), "%u unread  •  X: Refresh", st.unread_count);
+            sub = profLabel + "  •  " + std::to_string(st.unread_count) + " unread";
         } else {
-            std::snprintf(sub, sizeof(sub), "All caught up  •  X: Refresh");
+            sub = profLabel + "  •  X: Refresh";
         }
         m_frame->setSubtitle(sub);
 
@@ -754,11 +962,12 @@ private:
             }
         }
 
+        addProfileRow();
         this->restoreFocus();
     }
 
     tsl::elm::OverlayFrame *m_frame = nullptr;
-    tsl::elm::List         *m_list = nullptr;
+    SafeList               *m_list = nullptr;
 
     OpmsgStatus       m_lastStatus = {};
     OpmsgConversation m_lastConvs[OPMSG_MAX_CONVERSATIONS] = {};

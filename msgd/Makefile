@@ -20,7 +20,7 @@ INCLUDES	:=	../include source
 
 ARCH	:=	-march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
 
-CFLAGS	:=	-g -Wall -Wextra -O2 -std=c11 -ffunction-sections -fdata-sections \
+CFLAGS	:=	-g -Wall -Wextra -O2 -std=gnu11 -ffunction-sections -fdata-sections \
 			$(ARCH) $(DEFINES)
 CFLAGS	+=	$(INCLUDE) -D__SWITCH__
 

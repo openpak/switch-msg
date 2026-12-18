@@ -14,7 +14,7 @@
  */
 static u8   g_bsd_tmem[0x28000] __attribute__((aligned(0x1000)));
 static u8   g_hostent[0x400];
-static char g_req[4096];
+static char g_req[6144];
 static char g_resp[OPMSG_HTTP_RESP_CAP + 1];
 static char g_decode[OPMSG_HTTP_RESP_CAP + 1];
 
@@ -135,12 +135,16 @@ OpmsgHttpResult opmsg_http_request(
     const char *req_body,
     size_t req_body_len,
     const char *idempotency_key,
+    const char *bearer_override,
     uint32_t timeout_ms,
     const volatile bool *cancel_flag,
     OpmsgHttpResponse *out_resp
 ) {
     if (!cfg || !method || !path_and_query || !out_resp) return OPMSG_HTTP_ERR_PARSE;
     memset(out_resp, 0, sizeof(*out_resp));
+
+    const char *bearer = (bearer_override && bearer_override[0] != '\0') ? bearer_override : cfg->token;
+    if (!bearer || bearer[0] == '\0') return OPMSG_HTTP_ERR_PARSE;
 
     if (!g_have_bsd || !g_have_ssl) return OPMSG_HTTP_ERR_NET;
     if (cancel_flag && *cancel_flag) return OPMSG_HTTP_CANCELLED;
@@ -168,7 +172,7 @@ OpmsgHttpResult opmsg_http_request(
                 "Idempotency-Key: %s\r\n"
                 "Connection: close\r\n\r\n",
                 method, cfg->base_path, path_and_query,
-                cfg->host, cfg->token, req_body_len, idempotency_key
+                cfg->host, bearer, req_body_len, idempotency_key
             );
         } else {
             req_len = snprintf(
@@ -183,9 +187,23 @@ OpmsgHttpResult opmsg_http_request(
                 "Content-Length: %zu\r\n"
                 "Connection: close\r\n\r\n",
                 method, cfg->base_path, path_and_query,
-                cfg->host, cfg->token, req_body_len
+                cfg->host, bearer, req_body_len
             );
         }
+    } else if (strcmp(method, "POST") == 0) {
+        req_len = snprintf(
+            g_req, sizeof(g_req),
+            "%s %s%s HTTP/1.1\r\n"
+            "Host: %s\r\n"
+            "User-Agent: openpak-msgd/1\r\n"
+            "Accept: application/json\r\n"
+            "Accept-Encoding: identity\r\n"
+            "Authorization: Bearer %s\r\n"
+            "Content-Length: 0\r\n"
+            "Connection: close\r\n\r\n",
+            method, cfg->base_path, path_and_query,
+            cfg->host, bearer
+        );
     } else {
         req_len = snprintf(
             g_req, sizeof(g_req),
@@ -197,11 +215,12 @@ OpmsgHttpResult opmsg_http_request(
             "Authorization: Bearer %s\r\n"
             "Connection: close\r\n\r\n",
             method, cfg->base_path, path_and_query,
-            cfg->host, cfg->token
+            cfg->host, bearer
         );
     }
 
     if (req_len <= 0 || (size_t)req_len >= sizeof(g_req)) {
+        memset(g_req, 0, sizeof(g_req));
         return OPMSG_HTTP_ERR_LARGE;
     }
 
@@ -322,6 +341,7 @@ OpmsgHttpResult opmsg_http_request(
     result = OPMSG_HTTP_OK;
 
 done:
+    memset(g_req, 0, sizeof(g_req));
     if (have_conn) sslConnectionClose(&conn);
     if (ssl_fd >= 0) bsdClose(ssl_fd);
     if (sfd >= 0 && sfd != ssl_fd) bsdClose(sfd);

@@ -249,7 +249,7 @@ private:
         m_list->addItem(new tsl::elm::CategoryHeader("Mode"));
         auto *autoItem = new tsl::elm::ListItem(
             "Auto (follow active user)",
-            (!st.pinned && !isManual) ? "\u2713" : ""
+            (!st.pinned && !isManual) ? "\uE14B" : ""
         );
         autoItem->setClickListener([this](u64 keys) {
             if (keys & HidNpadButton_A) {
@@ -281,7 +281,7 @@ private:
                     });
                     m_list->addItem(item);
                 } else {
-                    auto *item = new tsl::elm::ListItem(name, p.active ? "\u2713" : "");
+                    auto *item = new tsl::elm::ListItem(name, p.active ? "\uE14B" : "");
                     uint64_t u0 = p.uid[0];
                     uint64_t u1 = p.uid[1];
                     item->setClickListener([this, u0, u1](u64 keys) {

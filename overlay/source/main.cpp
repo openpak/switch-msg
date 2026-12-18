@@ -20,6 +20,11 @@ bool    g_thread_force_refresh = false;
 bool    g_inbox_force_refresh = false;
 std::string g_send_banner;
 
+/* Scratch buffers in BSS rather than ovlloader's small thread stack. */
+OpmsgProfile      g_tmp_profiles[OPMSG_MAX_PROFILES];
+OpmsgConversation g_tmp_convs[OPMSG_MAX_CONVERSATIONS];
+OpmsgMessage      g_tmp_msgs[OPMSG_MAX_MESSAGES];
+
 u64 nowNs() {
     return armTicksToNs(armGetSystemTick());
 }
@@ -177,6 +182,14 @@ public:
         return m_frame;
     }
 
+    virtual void update() override {
+        if (m_pendingGoBack) {
+            m_pendingGoBack = false;
+            tsl::goBack();
+            return;
+        }
+    }
+
 private:
     void selectUid(const uint64_t uid[2]) {
         if (!g_opmsg_ready || !opmsgIsConnected(&g_opmsg)) {
@@ -190,7 +203,7 @@ private:
             return;
         }
         g_inbox_force_refresh = true;
-        tsl::goBack();
+        m_pendingGoBack = true;
     }
 
     void populate() {
@@ -215,9 +228,9 @@ private:
             return;
         }
 
-        OpmsgProfile profiles[OPMSG_MAX_PROFILES] = {};
+        std::memset(g_tmp_profiles, 0, sizeof(g_tmp_profiles));
         uint32_t count = 0;
-        Result rc = opmsgListProfiles(&g_opmsg, profiles, OPMSG_MAX_PROFILES, &count);
+        Result rc = opmsgListProfiles(&g_opmsg, g_tmp_profiles, OPMSG_MAX_PROFILES, &count);
         if (R_FAILED(rc)) {
             disconnectOpmsg();
             m_frame->setSubtitle("IPC error");
@@ -253,7 +266,7 @@ private:
             m_list->addItem(new tsl::elm::ListItem("No local profiles found", ""));
         } else {
             for (uint32_t i = 0; i < count; i++) {
-                const OpmsgProfile &p = profiles[i];
+                const OpmsgProfile &p = g_tmp_profiles[i];
                 std::string name = sanitizeSingleLine(
                     p.nickname[0] ? p.nickname : "User", OPMSG_NICKNAME_MAX - 1
                 );
@@ -289,6 +302,7 @@ private:
 
     tsl::elm::OverlayFrame *m_frame = nullptr;
     SafeList               *m_list = nullptr;
+    bool                    m_pendingGoBack = false;
 };
 
 /* ---- Screen 3: Compact QWERTY Keyboard ------------------------------------------------- */
@@ -314,6 +328,20 @@ public:
         return frame;
     }
 
+    virtual void update() override {
+        if (m_pendingSubmit) {
+            m_pendingSubmit = false;
+            performSubmit();
+            tsl::goBack();
+            return;
+        }
+        if (m_pendingGoBack) {
+            m_pendingGoBack = false;
+            tsl::goBack();
+            return;
+        }
+    }
+
     virtual bool handleInput(
         u64 keysDown,
         u64 keysHeld,
@@ -324,6 +352,10 @@ public:
         (void)keysHeld;
         (void)joyStickPosLeft;
         (void)joyStickPosRight;
+
+        if (m_pendingSubmit || m_pendingGoBack) {
+            return true;
+        }
 
         if (keysDown & HidNpadButton_AnyUp) {
             m_row = (m_row + kRowCount - 1) % kRowCount;
@@ -353,7 +385,7 @@ public:
             if (!m_text.empty()) {
                 popLastUtf8Char(m_text);
             } else {
-                tsl::goBack();
+                m_pendingGoBack = true;
             }
             return true;
         }
@@ -366,11 +398,11 @@ public:
             return true;
         }
         if (keysDown & HidNpadButton_Plus) {
-            submit();
+            requestSubmit();
             return true;
         }
         if (keysDown & HidNpadButton_L) {
-            tsl::goBack();
+            m_pendingGoBack = true;
             return true;
         }
 
@@ -419,14 +451,20 @@ private:
         }
     }
 
-    void submit() {
+    void requestSubmit() {
         if (m_text.empty()) {
             m_status = "Type a message first";
             return;
         }
+        m_pendingSubmit = true;
+    }
+
+    void performSubmit() {
+        if (m_text.empty()) {
+            return;
+        }
         if (!g_opmsg_ready || !opmsgIsConnected(&g_opmsg)) {
             g_send_banner = "openpak-msgd not running";
-            tsl::goBack();
             return;
         }
         uint32_t res = OPMSG_ERR_INTERNAL;
@@ -439,7 +477,6 @@ private:
             g_thread_force_refresh = true;
             g_inbox_force_refresh = true;
         }
-        tsl::goBack();
     }
 
     void activateKey(int r, int c) {
@@ -455,7 +492,7 @@ private:
             case 0: m_shift = !m_shift; break;
             case 1: appendChar(' '); break;
             case 2: popLastUtf8Char(m_text); break;
-            case 3: submit(); break;
+            case 3: requestSubmit(); break;
             default: break;
         }
     }
@@ -598,6 +635,8 @@ private:
     int  m_col = 0;
     bool m_shift = false;
     bool m_wasTouching = false;
+    bool m_pendingSubmit = false;
+    bool m_pendingGoBack = false;
     s32  m_originX = 0;
     s32  m_originY = 0;
     s32  m_areaW = 0;
@@ -630,6 +669,14 @@ public:
     }
 
     virtual void update() override {
+        if (m_pendingOpenProfiles) {
+            m_pendingOpenProfiles = false;
+            tryConnectOpmsg();
+            if (g_opmsg_ready) {
+                tsl::changeTo<ProfileGui>();
+                return;
+            }
+        }
         if (!g_send_banner.empty()) {
             m_frame->setSubtitle(g_send_banner + "  •  X: Refresh");
             g_send_banner.clear();
@@ -663,11 +710,8 @@ public:
             return true;
         }
         if (keysDown & HidNpadButton_Y) {
-            tryConnectOpmsg();
-            if (g_opmsg_ready) {
-                tsl::changeTo<ProfileGui>();
-                return true;
-            }
+            m_pendingOpenProfiles = true;
+            return true;
         }
         return false;
     }
@@ -693,11 +737,11 @@ private:
     void reload(bool forceRebuild) {
         m_lastRefreshNs = nowNs();
 
-        OpmsgMessage msgs[OPMSG_MAX_MESSAGES];
+        std::memset(g_tmp_msgs, 0, sizeof(g_tmp_msgs));
         uint32_t count = 0;
         bool connected = g_opmsg_ready && opmsgIsConnected(&g_opmsg);
         if (connected) {
-            Result rc = opmsgListMessages(&g_opmsg, m_peerId.c_str(), msgs, OPMSG_MAX_MESSAGES, &count);
+            Result rc = opmsgListMessages(&g_opmsg, m_peerId.c_str(), g_tmp_msgs, OPMSG_MAX_MESSAGES, &count);
             if (R_FAILED(rc)) {
                 disconnectOpmsg();
                 connected = false;
@@ -709,9 +753,9 @@ private:
         if (!forceRebuild && m_loadedOnce && connected == m_lastConnected && count == m_lastCount) {
             bool same = true;
             for (uint32_t i = 0; i < count; i++) {
-                if (std::strcmp(msgs[i].id, m_lastMsgs[i].id) != 0 ||
-                    std::strcmp(msgs[i].body, m_lastMsgs[i].body) != 0 ||
-                    msgs[i].mine != m_lastMsgs[i].mine) {
+                if (std::strcmp(g_tmp_msgs[i].id, m_lastMsgs[i].id) != 0 ||
+                    std::strcmp(g_tmp_msgs[i].body, m_lastMsgs[i].body) != 0 ||
+                    g_tmp_msgs[i].mine != m_lastMsgs[i].mine) {
                     same = false;
                     break;
                 }
@@ -723,7 +767,7 @@ private:
         m_lastConnected = connected;
         m_lastCount = count;
         if (count > 0) {
-            std::memcpy(m_lastMsgs, msgs, count * sizeof(OpmsgMessage));
+            std::memcpy(m_lastMsgs, g_tmp_msgs, count * sizeof(OpmsgMessage));
         }
 
         this->removeFocus();
@@ -742,8 +786,8 @@ private:
             m_list->addItem(new tsl::elm::ListItem("No messages yet", ""));
         } else {
             for (uint32_t i = 0; i < count; i++) {
-                std::string sender = msgs[i].mine ? "You: " : (sanitizeSingleLine(m_peerName.c_str(), 18) + ": ");
-                std::string line = sender + sanitizeSingleLine(msgs[i].body, OPMSG_BODY_MAX - 1);
+                std::string sender = g_tmp_msgs[i].mine ? "You: " : (sanitizeSingleLine(m_peerName.c_str(), 18) + ": ");
+                std::string line = sender + sanitizeSingleLine(g_tmp_msgs[i].body, OPMSG_BODY_MAX - 1);
                 m_list->addItem(new tsl::elm::ListItem(line, ""));
             }
         }
@@ -785,6 +829,7 @@ private:
     uint32_t     m_lastCount = 0;
     bool         m_lastConnected = false;
     bool         m_loadedOnce = false;
+    bool         m_pendingOpenProfiles = false;
     u64          m_lastRefreshNs = 0;
 };
 
@@ -804,6 +849,14 @@ public:
     }
 
     virtual void update() override {
+        if (m_pendingOpenProfiles) {
+            m_pendingOpenProfiles = false;
+            tryConnectOpmsg();
+            if (g_opmsg_ready) {
+                tsl::changeTo<ProfileGui>();
+                return;
+            }
+        }
         u64 now = nowNs();
         if (g_inbox_force_refresh || (now - m_lastRefreshNs) >= kRefreshIntervalNs) {
             g_inbox_force_refresh = false;
@@ -833,11 +886,8 @@ public:
             return true;
         }
         if (keysDown & HidNpadButton_Y) {
-            tryConnectOpmsg();
-            if (g_opmsg_ready) {
-                tsl::changeTo<ProfileGui>();
-                return true;
-            }
+            m_pendingOpenProfiles = true;
+            return true;
         }
         return false;
     }
@@ -848,7 +898,7 @@ private:
 
         bool svcUp = g_opmsg_ready && opmsgIsConnected(&g_opmsg);
         OpmsgStatus st = {};
-        OpmsgConversation convs[OPMSG_MAX_CONVERSATIONS] = {};
+        std::memset(g_tmp_convs, 0, sizeof(g_tmp_convs));
         uint32_t count = 0;
 
         if (svcUp) {
@@ -857,7 +907,7 @@ private:
                 disconnectOpmsg();
                 svcUp = false;
             } else if (st.authenticated) {
-                rc = opmsgListConversations(&g_opmsg, convs, OPMSG_MAX_CONVERSATIONS, &count);
+                rc = opmsgListConversations(&g_opmsg, g_tmp_convs, OPMSG_MAX_CONVERSATIONS, &count);
                 if (R_FAILED(rc)) {
                     disconnectOpmsg();
                     svcUp = false;
@@ -868,7 +918,7 @@ private:
 
         if (!forceRebuild && m_loadedOnce && svcUp == m_lastSvcUp &&
             std::memcmp(&st, &m_lastStatus, sizeof(st)) == 0 && count == m_lastCount &&
-            (count == 0 || std::memcmp(convs, m_lastConvs, count * sizeof(OpmsgConversation)) == 0)) {
+            (count == 0 || std::memcmp(g_tmp_convs, m_lastConvs, count * sizeof(OpmsgConversation)) == 0)) {
             return;
         }
 
@@ -877,7 +927,7 @@ private:
         m_lastStatus = st;
         m_lastCount = count;
         if (count > 0) {
-            std::memcpy(m_lastConvs, convs, count * sizeof(OpmsgConversation));
+            std::memcpy(m_lastConvs, g_tmp_convs, count * sizeof(OpmsgConversation));
         }
 
         this->removeFocus();
@@ -941,16 +991,16 @@ private:
             m_list->addItem(new tsl::elm::ListItem("No conversations yet", ""));
         } else {
             for (uint32_t i = 0; i < count; i++) {
-                std::string peerId(convs[i].peer_id);
+                std::string peerId(g_tmp_convs[i].peer_id);
                 std::string name = sanitizeSingleLine(
-                    convs[i].username[0] ? convs[i].username : convs[i].peer_id, 24
+                    g_tmp_convs[i].username[0] ? g_tmp_convs[i].username : g_tmp_convs[i].peer_id, 24
                 );
-                std::string preview = sanitizeSingleLine(convs[i].preview, 48);
-                std::string label = (convs[i].unread ? "\u2022 " : "") + name;
+                std::string preview = sanitizeSingleLine(g_tmp_convs[i].preview, 48);
+                std::string label = (g_tmp_convs[i].unread ? "\u2022 " : "") + name;
                 if (!preview.empty()) {
                     label += " \u2014 " + preview;
                 }
-                auto *item = new tsl::elm::ListItem(label, convs[i].unread ? "NEW" : "");
+                auto *item = new tsl::elm::ListItem(label, g_tmp_convs[i].unread ? "NEW" : "");
                 item->setClickListener([peerId, name](u64 keys) {
                     if (keys & HidNpadButton_A) {
                         tsl::changeTo<ThreadGui>(peerId, name);
@@ -974,6 +1024,7 @@ private:
     uint32_t          m_lastCount = 0;
     bool              m_lastSvcUp = false;
     bool              m_loadedOnce = false;
+    bool              m_pendingOpenProfiles = false;
     u64               m_lastRefreshNs = 0;
 };
 

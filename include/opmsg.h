@@ -48,7 +48,8 @@ typedef enum OpmsgCommand {
     OPMSG_CMD_MARK_READ          = 4, /* in: char peer_id[64] */
     OPMSG_CMD_REFRESH_NOW        = 5, /* signals poller thread to wake immediately */
     OPMSG_CMD_LIST_PROFILES      = 6, /* out: u32 count, HipcMapAlias Out OpmsgProfile[8] */
-    OPMSG_CMD_SELECT_PROFILE     = 7  /* in: uint64_t uid[2] ({0,0} = Auto follow last opened user) */
+    OPMSG_CMD_SELECT_PROFILE     = 7, /* in: uint64_t uid[2] ({0,0} = Auto follow last opened user) */
+    OPMSG_CMD_DISCORD_NOTICE     = 8  /* No payload. Generic notification only. */
 } OpmsgCommand;
 
 /* Result/status codes returned in OpmsgStatus.last_error and SendMessage. */

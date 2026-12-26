@@ -84,6 +84,7 @@ void __appExit(void) {
 }
 
 static Mutex       g_lock;
+static Mutex       g_toast_lock;
 static OpmsgCache  g_cache;
 static OpmsgConfig g_cfg;
 static UEvent      g_wake_event;
@@ -213,7 +214,11 @@ static bool ensure_ovln_sender(void) {
 }
 
 static void send_dm_toast(const char *from_username, const char *preview, uint64_t from_nsa_id) {
-    if (!ensure_ovln_sender()) return;
+    mutexLock(&g_toast_lock);
+    if (!ensure_ovln_sender()) {
+        mutexUnlock(&g_toast_lock);
+        return;
+    }
 
     OpmsgOvlnPayload payload;
     opmsg_build_ovln_payload(&payload, from_username, preview, from_nsa_id, &g_ovln_seq);
@@ -230,6 +235,7 @@ static void send_dm_toast(const char *from_username, const char *preview, uint64
     opt.overflow_option = OvlnOverflowOption_RemoveFront;
 
     Result rc = ovlnsndSend(&g_ovln_sender, opt, &msg);
+    mutexUnlock(&g_toast_lock);
     if (R_FAILED(rc)) {
         lg("ovlnsndSend failed rc=0x%x", rc);
     }
@@ -612,7 +618,6 @@ static bool exchange_device_token(
     }
     if (reset_cache) {
         opmsg_cache_clear_data(&g_cache);
-        g_ovln_seq = 1;
     }
     mutexUnlock(&g_lock);
 
@@ -650,7 +655,6 @@ static bool sync_auth_and_profile(bool immediate_retry) {
                 "Manual token", 12
             );
             opmsg_cache_clear_data(&g_cache);
-            g_ovln_seq = 1;
             lg("loaded manual token override host=%s port=%u", g_cfg.host, (unsigned)g_cfg.port);
         }
         mutexUnlock(&g_lock);
@@ -727,7 +731,6 @@ static bool sync_auth_and_profile(bool immediate_retry) {
         g_cache.status.authenticated = 0;
         g_cache.status.last_error = OPMSG_ERR_NOT_AUTHENTICATED;
         opmsg_cache_clear_data(&g_cache);
-        g_ovln_seq = 1;
         mutexUnlock(&g_lock);
         was_authed = false;
         g_auth_fail_count = 0;
@@ -1178,8 +1181,11 @@ static void poller_thread_main(void *arg) {
     }
 
     opmsg_http_exit();
+    mutexLock(&g_toast_lock);
     if (g_ovln_ok) ovlnsndCloseSender(&g_ovln_sender);
     if (g_ovln_inited) ovlnsndExit();
+    g_ovln_ok = g_ovln_inited = false;
+    mutexUnlock(&g_toast_lock);
     if (g_acc_inited) accountExit();
     if (nifm_ok) nifmExit();
 }
@@ -1253,6 +1259,17 @@ static bool handle_ipc_message(void *tls) {
     }
 
     switch (hdr.command_id) {
+        case OPMSG_CMD_DISCORD_NOTICE: {
+            /* No client-supplied strings, IDs or Discord account data. */
+            static u64 next_allowed_ms;
+            const u64 now = now_ms();
+            if (now >= next_allowed_ms) {
+                next_allowed_ms = now + 3000;
+                send_dm_toast("Discord", "New message", 0);
+            }
+            write_cmif_reply(tls, 0, NULL, 0);
+            return true;
+        }
         case OPMSG_CMD_GET_STATUS: {
             OpmsgStatus st;
             mutexLock(&g_lock);
@@ -1433,6 +1450,7 @@ int main(int argc, char **argv) {
     (void)argv;
 
     mutexInit(&g_lock);
+    mutexInit(&g_toast_lock);
     opmsg_cache_init(&g_cache);
     opmsg_config_set_default(&g_cfg);
     ueventCreate(&g_wake_event, false);

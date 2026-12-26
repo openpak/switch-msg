@@ -62,3 +62,9 @@ podman run --rm -v "$PWD":/src:Z -w /src docker.io/devkitpro/devkita64 make all
 ## Licence
 
 AGPL-3.0-only, see [LICENSE](LICENSE).
+
+### Optional Discord notifications (development)
+
+The Switch Discord module can request a generic native alert using a payload-free `opmsg` command 8. The caller supplies no sender, preview, account identifier or credentials. Any local client with service access can request this fixed notice. The IPC handler coalesces requests within three seconds. Native notifications share a serialized sender with OpenPak chat. Discord alerts do not enter the OpenPak conversation cache and do not require the OpenPak overlay.
+
+Build with a libnx revision including `switch/services/ovln.h` (tested with 846b36ed45ee65afaafc683edc77cb115b58c689). Hardware notification delivery and Game Cards launching remain unverified.

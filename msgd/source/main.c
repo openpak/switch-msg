@@ -416,6 +416,28 @@ static void record_auth_failure(u64 now) {
     g_auth_retry_after_ms = now + backoff;
 }
 
+/* acc:u1 ListOpenUsersInApplication. Never infer the player from list order. */
+static int playing_user(AccountUid *out) {
+    AccountUid users[ACC_USER_LIST_SIZE] = {0};
+    if (!g_acc_inited || !hosversionAtLeast(10, 0, 0)) return -1;
+    Result rc = serviceDispatch(accountGetServiceSession(), 120,
+        .buffer_attrs = { SfBufferAttr_HipcPointer | SfBufferAttr_Out },
+        .buffers = { { users, sizeof(users) } });
+    if (R_FAILED(rc)) return -1;
+    int count = 0;
+    for (size_t i = 0; i < ACC_USER_LIST_SIZE; ++i) {
+        if (!accountUidIsValid(&users[i])) continue;
+        *out = users[i];
+        ++count;
+    }
+    return count;
+}
+
+static bool still_playing(AccountUid player) {
+    AccountUid current = {0};
+    return playing_user(&current) == 1 && uid_eq(current, player);
+}
+
 /*
  * Enumerates local profiles via acc:u1, updates g_profiles under g_lock, and selects
  * the target profile (unless manual_override is true, in which case no profile is active).
@@ -482,7 +504,17 @@ static bool refresh_profiles(
 
     int target_idx = -1;
     if (!manual_override && linked_count > 0) {
-        if (pinned) {
+        AccountUid playing = {0};
+        int opened = playing_user(&playing);
+        if (opened != 0) {
+            pinned = false;
+            for (uint32_t i = 0; i < count; i++) {
+                if (opened == 1 && g_tmp_profiles[i].linked && uid_eq(uids[i], playing)) {
+                    target_idx = (int)i;
+                    break;
+                }
+            }
+        } else if (pinned) {
             for (uint32_t i = 0; i < count; i++) {
                 if (g_tmp_profiles[i].linked && uid_eq(uids[i], pinned_uid)) {
                     target_idx = (int)i;
@@ -926,19 +958,13 @@ static void drain_send_queue(const OpmsgConfig *cfg) {
 }
 
 #define COMMUNITY_PROFILE_PATH "sdmc:/config/openpak-community.session"
-#define COMMUNITY_KEY_PATH COMMUNITY_PROFILE_PATH ".alerts"
-
-static bool community_profile_present(void) {
-    struct stat st;
-    return stat(COMMUNITY_PROFILE_PATH, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
-}
-
 static OpmsgHttpResult poll_events(OpmsgConfig *cfg, bool seed_only, bool *out_any_new) {
     if (out_any_new) *out_any_new = false;
 
     char latest[OPMSG_ID_MAX];
     mutexLock(&g_lock);
-    bool device = !g_using_manual_token && !g_profile_changed;
+    AccountUid player = g_active_uid;
+    bool device = !g_using_manual_token && !g_profile_changed && accountUidIsValid(&player);
     memcpy(latest, g_cache.status.latest_id, sizeof(latest));
     mutexUnlock(&g_lock);
 
@@ -961,17 +987,37 @@ static OpmsgHttpResult poll_events(OpmsgConfig *cfg, bool seed_only, bool *out_a
 
     uint32_t timeout_ms = seed_only ? 10000U : 25000U;
     OpmsgHttpResponse resp;
-    if (device && !strcmp(cfg->base_url, OPMSG_DEFAULT_BASE_URL) && community_profile_present())
-        opmsg_load_installation(COMMUNITY_KEY_PATH, cfg->community_key);
+    char key_path[128], current_path[128];
+    uint8_t hash[32];
+    memset(cfg->community_key, 0, sizeof(cfg->community_key));
+    bool loaded = false;
+    if (device && still_playing(player) && !strcmp(cfg->base_url, OPMSG_DEFAULT_BASE_URL)) {
+        sha256CalculateHash(hash, &player, sizeof(player));
+        loaded = opmsg_alert_path(COMMUNITY_PROFILE_PATH, hash, key_path, sizeof(key_path)) &&
+                 opmsg_load_installation(key_path, cfg->community_key);
+    }
     OpmsgHttpResult hr = opmsg_http_request(
         cfg, "GET", path, NULL, 0, NULL, NULL, timeout_ms, seed_only ? NULL : &g_wake_poller, &resp
     );
     /* Discard an in-flight alert when the applet disabled or rotated its key. */
-    bool registered = hr == OPMSG_HTTP_OK &&
-        opmsg_installation_current(COMMUNITY_KEY_PATH, cfg->community_key) && community_profile_present();
+    bool registered = hr == OPMSG_HTTP_OK && loaded &&
+        opmsg_alert_path(COMMUNITY_PROFILE_PATH, hash, current_path, sizeof(current_path)) &&
+        !strcmp(key_path, current_path) && opmsg_installation_current(key_path, cfg->community_key);
     memset(cfg->community_key, 0, sizeof(cfg->community_key));
     if (hr != OPMSG_HTTP_OK) {
         return hr;
+    }
+    if (device) {
+        AccountUid current = {0};
+        int opened = playing_user(&current);
+        if (opened != 0 && (opened != 1 || !uid_eq(current, player))) {
+            mutexLock(&g_lock);
+            g_profile_changed = true;
+            opmsg_cache_clear_data(&g_cache);
+            mutexUnlock(&g_lock);
+            return OPMSG_HTTP_CANCELLED;
+        }
+        registered = registered && opened == 1;
     }
     if (!handle_auth_status(resp.status)) {
         return OPMSG_HTTP_ERR_NET;
@@ -1043,7 +1089,7 @@ static OpmsgHttpResult poll_events(OpmsgConfig *cfg, bool seed_only, bool *out_a
     if (unread_count >= 0) {
         g_cache.status.unread_count = (uint32_t)unread_count;
     }
-    bool eligible = registered && !g_using_manual_token && !g_profile_changed &&
+    bool eligible = registered && uid_eq(player, g_active_uid) && !g_using_manual_token && !g_profile_changed &&
                     g_cache.status.authenticated && strcmp(cfg->token, g_cfg.token) == 0;
     bool notify_community = opmsg_community_advance(&g_cache.community, eligible ? &community : NULL);
     if (seed_only) {
@@ -1053,7 +1099,7 @@ static OpmsgHttpResult poll_events(OpmsgConfig *cfg, bool seed_only, bool *out_a
     mutexUnlock(&g_lock);
 
     if (!seed_only) {
-        if (notify_community) send_dm_toast("OpenPak Community", "New message", 0);
+        if (notify_community && still_playing(player)) send_dm_toast("OpenPak Community", "New message", 0);
         for (size_t i = 0; i < count; i++) {
             if (notify_mask[i]) {
                 send_dm_toast(

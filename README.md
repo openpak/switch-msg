@@ -15,7 +15,7 @@ OpenPak's Nintendo Switch background messaging sysmodule, Tesla/Ultrahand compan
   - Long-polls `/_openpak/chat/events?after_id=<id>&timeout=20s` over `libnx` `ssl` + `bsd:u` (seeds `latest_id` with `timeout=0` on startup so old messages never fire stale toasts).
   - Emits native `overlayDisp` top-left notifications via `ovln:snd` (source `"overlay"`, tag `10001`, `0x50` bytes: NUL-terminated UTF-8 username in `0x00..0x3F`, little-endian `u64` `nsa_id` in `0x48..0x4F`, with an incrementing fallback counter when `nsa_id` is `0`). Message body text is never placed in toasts.
   - Serves the `"opmsg"` CMIF IPC service (up to 4 concurrent sessions) backed by an in-memory cache of up to 10 conversations and 16 messages per thread.
-  - Authenticates automatically via `acc:u1` (`AccountServiceType_System`): enumerates local profiles, checks BAAS link status, fetches the selected profile's `id_token`, and exchanges it at `POST /_openpak/chat/device-token` for a scoped `chat:dm` RS256 bearer token (refreshed every 12 hours or on HTTP `401`). Auto mode picks the sole linked profile or follows `accountGetLastOpenedUser()` when multiple linked profiles exist; clients may pin a specific profile via IPC.
+  - Authenticates automatically via `acc:u1` (`AccountServiceType_System`): enumerates local profiles, checks BAAS link status, fetches the selected profile's `id_token`, and exchanges it at `POST /_openpak/chat/device-token` for a scoped `chat:dm` RS256 bearer token (refreshed every 12 hours or on HTTP `401`). During play the single open player takes priority over an IPC pin. Outside gameplay auto mode picks the sole linked profile or follows `accountGetLastOpenedUser()` when multiple linked profiles exist; clients may pin a specific profile via IPC.
   - Supports an optional `msg_token.json` override (a non-empty `token` overrides `acc:u1` login; an empty/omitted `token` still allows overriding `base_url` for staging servers). Raw tokens are never logged.
 - **`openpak-msg.ovl` (`overlay/`):**
   - Lightweight 4-screen `libtesla` overlay consuming `opmsg` IPC only (zero TLS/SSL or sockets):
@@ -89,7 +89,10 @@ cursor. Manual token overrides cannot enable alerts. The existing message
 cache, IPC and applet profile remain independent.
 
 After applet opt-in, the poller reads exactly 64 lowercase hex characters
-from `sdmc:/config/openpak-community.session.alerts`. This is a separate
+from `sdmc:/config/openpak-community.session.<uid-hash>.alerts` for the
+selected player. The service checks the active player again after polling
+and suppresses alerts when the player changed or several are active.
+This is a separate
 unencrypted installation secret. Keep FTPd closed and protect the SD card.
 The poller checks the encrypted profile file exists without opening it.
 Only a device-token GET to the default events route carries the

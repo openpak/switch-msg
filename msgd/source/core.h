@@ -26,6 +26,7 @@ typedef struct OpmsgConfig {
     char     community_key[65]; /* Populated only on the poller copy. */
 } OpmsgConfig;
 
+bool opmsg_alert_path(const char *base, const uint8_t hash[16], char *out, size_t cap);
 bool opmsg_load_installation(const char *file, char key[65]);
 bool opmsg_installation_current(const char *file, const char key[65]);
 bool opmsg_attach_installation(const OpmsgConfig *cfg, const char *method, const char *path);

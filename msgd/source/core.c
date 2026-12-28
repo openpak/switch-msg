@@ -1,6 +1,8 @@
 #include "core.h"
 
 #include <ctype.h>
+#include <errno.h>
+#include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -614,6 +616,29 @@ static bool j_read_u64_flex(JsonCur *c, uint64_t *out) {
 
 static bool valid_installation(const char key[65]) {
     return key[64] == 0 && strspn(key, "0123456789abcdef") == 64;
+}
+
+/* Match Community Player::savePath. A player save always takes precedence,
+ * even when its alerts are off. Only an absent save permits legacy lookup. */
+bool opmsg_alert_path(const char *base, const uint8_t hash[16], char *out, size_t cap) {
+    static const char hex[] = "0123456789abcdef";
+    char suffix[33] = {0};
+    for (size_t i = 0; i < 16; ++i) {
+        suffix[i * 2] = hex[hash[i] >> 4];
+        suffix[i * 2 + 1] = hex[hash[i] & 15];
+    }
+    int n = snprintf(out, cap, "%s.%s", base, suffix);
+    if (n < 0 || (size_t)n >= cap) return false;
+    struct stat st;
+    if (stat(out, &st) != 0) {
+        if (errno != ENOENT || stat(base, &st) != 0) return false;
+        n = (int)strlen(base);
+        out[n] = 0;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        (size_t)n + sizeof(".alerts") > cap) return false;
+    memcpy(out + n, ".alerts", sizeof(".alerts"));
+    return true;
 }
 
 bool opmsg_load_installation(const char *file, char key[65]) {

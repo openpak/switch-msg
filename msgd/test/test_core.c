@@ -566,6 +566,29 @@ static void test_community_poll(void) {
 #undef SNAP
 #undef GRANT
 
+static void test_player_alert_path(void) {
+    char base[4096], path[4160], linked[4160], expected[4160];
+    const char *dir = getenv("TMPDIR");
+    int n = snprintf(base, sizeof(base), "%s/player-XXXXXX", dir && dir[0] ? dir : ".");
+    assert(n > 0 && (size_t)n < sizeof(base));
+    int fd = mkstemp(base);
+    uint8_t a[16] = {0xfe, 0x12}, b[16] = {0x13};
+    assert(fd >= 0 && !opmsg_alert_path(base, a, path, sizeof(path)));
+    assert(write(fd, "p", 1) == 1 && close(fd) == 0);
+    snprintf(expected, sizeof(expected), "%s.alerts", base);
+    assert(opmsg_alert_path(base, a, path, sizeof(path)) && !strcmp(path, expected));
+    snprintf(linked, sizeof(linked), "%s.fe120000000000000000000000000000", base);
+    FILE *f = fopen(linked, "wb");
+    assert(f && !opmsg_alert_path(base, a, path, sizeof(path)));
+    assert(fputc('p', f) != EOF && fclose(f) == 0);
+    assert(opmsg_alert_path(base, b, path, sizeof(path)) && !strcmp(path, expected));
+    assert(!opmsg_alert_path(base, a, path, strlen(linked) + 2));
+    snprintf(expected, sizeof(expected), "%s.fe120000000000000000000000000000.alerts", base);
+    assert(opmsg_alert_path(base, a, path, sizeof(path)) && !strcmp(path, expected));
+    assert(unlink(base) == 0 && !opmsg_alert_path(base, b, path, sizeof(path)));
+    assert(unlink(linked) == 0 && !opmsg_alert_path(base, a, path, sizeof(path)));
+}
+
 static void test_community_installation(void) {
     char file[4096];
     const char *dir = getenv("TMPDIR");
@@ -603,6 +626,7 @@ static void test_community_installation(void) {
 }
 
 int main(void) {
+    RUN_TEST(test_player_alert_path);
     RUN_TEST(test_community_installation);
     RUN_TEST(test_community_poll);
     RUN_TEST(test_struct_layouts);

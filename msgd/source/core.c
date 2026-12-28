@@ -1012,13 +1012,44 @@ static bool parse_events_array(JsonCur *c, OpmsgEvent *out, size_t max_out, size
     }
 }
 
+/* Quoted grant:sequence:notify. Parse the exact wire slice to reject
+ * truncation, embedded NULs, escapes and overlong counters. */
+static OpmsgCommunitySignal community_signal(const char *s, size_t n) {
+    OpmsgCommunitySignal v = {0};
+    if (n != 53 || s[0] != '"' || s[33] != ':' || s[50] != ':' ||
+        (s[51] != '0' && s[51] != '1') || s[52] != '"') return v;
+    for (size_t i = 1; i < 50; i++) {
+        if (i == 33) continue;
+        int digit = hex_val(s[i]);
+        if (digit < 0 || (s[i] >= 'A' && s[i] <= 'F'))
+            return (OpmsgCommunitySignal){0};
+        if (i > 33) v.sequence = (v.sequence << 4) | (unsigned)digit;
+    }
+    memcpy(v.grant, s + 1, 32);
+    v.notify = s[51] == '1';
+    return v;
+}
+
+bool opmsg_community_advance(OpmsgCommunitySignal *cursor, const OpmsgCommunitySignal *next) {
+    if (!next || !next->grant[0]) {
+        *cursor = (OpmsgCommunitySignal){0};
+        return false;
+    }
+    bool same = strcmp(cursor->grant, next->grant) == 0;
+    if (same && next->sequence <= cursor->sequence) return false;
+    *cursor = *next;
+    return same && next->notify;
+}
+
 bool opmsg_parse_events_json(
     const char *json, size_t len,
     OpmsgEvent *out, size_t max_out, size_t *out_count,
     char *out_latest_id, size_t latest_id_cap,
-    int32_t *out_unread_count
+    int32_t *out_unread_count, OpmsgCommunitySignal *community
 ) {
     if (!json || !out_count || (max_out > 0 && !out)) return false;
+    bool seen_community = false;
+    if (community) *community = (OpmsgCommunitySignal){0};
     *out_count = 0;
     if (out_latest_id && latest_id_cap > 0) out_latest_id[0] = '\0';
     if (out_unread_count) *out_unread_count = -1;
@@ -1034,7 +1065,10 @@ bool opmsg_parse_events_json(
         if (j_expect(&c, '}')) return true;
         for (;;) {
             char key[32] = {0};
+            j_skip_ws(&c);
+            size_t key_start = c.pos;
             if (!j_read_string(&c, key, sizeof(key))) return false;
+            bool exact_key = c.pos - key_start == sizeof("community_dm") + 1;
             if (!j_expect(&c, ':')) return false;
             if (strcmp(key, "events") == 0) {
                 char vch = 0;
@@ -1044,6 +1078,13 @@ bool opmsg_parse_events_json(
                 } else if (!parse_events_array(&c, out, max_out, out_count)) {
                     return false;
                 }
+            } else if (community && strcmp(key, "community_dm") == 0) {
+                j_skip_ws(&c);
+                size_t start = c.pos;
+                if (!j_skip_value(&c)) return false;
+                *community = seen_community || !exact_key ? (OpmsgCommunitySignal){0}
+                    : community_signal(json + start, c.pos - start);
+                seen_community = true;
             } else if (strcmp(key, "latest_id") == 0) {
                 if (!j_read_string_or_scalar(&c, out_latest_id, latest_id_cap)) return false;
             } else if (strcmp(key, "unread_count") == 0) {
@@ -1055,7 +1096,10 @@ bool opmsg_parse_events_json(
             } else {
                 if (!j_skip_value(&c)) return false;
             }
-            if (j_expect(&c, '}')) return true;
+            if (j_expect(&c, '}')) {
+                j_skip_ws(&c);
+                return c.pos == c.len;
+            }
             if (!j_expect(&c, ',')) return false;
         }
     }

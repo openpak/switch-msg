@@ -53,7 +53,16 @@ typedef struct OpmsgPendingSend {
     uint64_t idempotency_seq;
 } OpmsgPendingSend;
 
+typedef struct OpmsgCommunitySignal {
+    char grant[33];
+    uint64_t sequence;
+    bool notify;
+} OpmsgCommunitySignal;
+
+bool opmsg_community_advance(OpmsgCommunitySignal *cursor, const OpmsgCommunitySignal *next);
+
 typedef struct OpmsgCache {
+    OpmsgCommunitySignal community;
     OpmsgStatus       status;
     OpmsgConversation convs[OPMSG_MAX_CONVERSATIONS];
     uint32_t          conv_count;
@@ -126,7 +135,7 @@ bool opmsg_parse_events_json(
     const char *json, size_t len,
     OpmsgEvent *out, size_t max_out, size_t *out_count,
     char *out_latest_id, size_t latest_id_cap,
-    int32_t *out_unread_count
+    int32_t *out_unread_count, OpmsgCommunitySignal *community
 );
 
 /* Builds {"body":"..."} JSON payload. Returns bytes written (excluding NUL), or 0 on error. */

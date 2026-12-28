@@ -410,7 +410,7 @@ static void test_events_json(void) {
     size_t count = 0;
     char latest[OPMSG_ID_MAX];
     int32_t unread = -1;
-    assert(opmsg_parse_events_json(json, strlen(json), evs, OPMSG_MAX_EVENTS, &count, latest, sizeof(latest), &unread));
+    assert(opmsg_parse_events_json(json, strlen(json), evs, OPMSG_MAX_EVENTS, &count, latest, sizeof(latest), &unread, NULL));
     assert(count == 2);
     assert(strcmp(latest, "m42") == 0);
     assert(unread == 3);
@@ -512,7 +512,59 @@ static void test_cache_and_queue(void) {
     assert(c.send_count == OPMSG_SEND_QUEUE_MAX - 1);
 }
 
+static bool community_poll(OpmsgCache *cache, const char *json) {
+    size_t count;
+    OpmsgCommunitySignal signal;
+    char latest[16];
+    int32_t unread;
+    assert(opmsg_parse_events_json(json, strlen(json), NULL, 0, &count,
+                                   latest, sizeof(latest), &unread, &signal));
+    assert(count == 0);
+    if (strstr(json, "latest_id")) {
+        assert(strcmp(latest, "32") == 0 && unread == 4);
+    }
+    return opmsg_community_advance(&cache->community, &signal);
+}
+
+#define SNAP(x) "{\"latest_id\":\"32\",\"events\":[],\"unread_count\":4,\"community_dm\":" x "}"
+#define GRANT "\"0123456789abcdef0123456789abcdef:"
+static void test_community_poll(void) {
+    static OpmsgCache cache;
+    opmsg_cache_init(&cache);
+    assert(!community_poll(&cache, SNAP(GRANT "0000000000000000:1\"")));
+    assert(community_poll(&cache, SNAP(GRANT "0000000000000020:1\"")));
+    assert(!community_poll(&cache, SNAP(GRANT "0000000000000020:1\"")));
+    assert(!community_poll(&cache, SNAP(GRANT "0000000000000001:1\"")));
+    assert(cache.community.sequence == 32);
+    assert(!community_poll(&cache, SNAP(GRANT "0000000000000021:0\"")));
+    assert(!community_poll(&cache, SNAP(GRANT "0000000000000021:1\"")));
+    assert(community_poll(&cache, SNAP(GRANT "ffffffffffffffff:1\"")));
+    assert(cache.community.sequence == UINT64_MAX);
+    assert(!community_poll(&cache, SNAP("\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:0000000000000022:1\"")));
+    assert(cache.community.sequence == 34);
+    assert(cache.seen_pos == 0 && cache.status.latest_id[0] == 0 && cache.status.unread_count == 0);
+    opmsg_cache_clear_data(&cache);
+    assert(!cache.community.grant[0]);
+    const char *invalid[] = {
+        "[]", "{}", SNAP("null"), SNAP("{}"), SNAP(GRANT "0000000000000023:2\""),
+        SNAP(GRANT "0000000000000023:1x\""), SNAP(GRANT "000000000000002g:1\""),
+        SNAP(GRANT "000000000000023:1\""), SNAP(GRANT "0000000000000023:1\\u0000\""),
+        SNAP("null,\"community_dm\":" GRANT "0000000000000023:1\"")
+    };
+    for (size_t i = 0; i < sizeof(invalid)/sizeof(invalid[0]); i++) {
+        assert(!community_poll(&cache, SNAP(GRANT "0000000000000022:1\"")));
+        assert(!community_poll(&cache, invalid[i]));
+        assert(!cache.community.grant[0]);
+    }
+    assert(!community_poll(&cache, SNAP(GRANT "0000000000000023:1\"")));
+    assert(!opmsg_community_advance(&cache.community, NULL));
+    assert(!community_poll(&cache, SNAP(GRANT "0000000000000024:1\"")));
+}
+#undef SNAP
+#undef GRANT
+
 int main(void) {
+    RUN_TEST(test_community_poll);
     RUN_TEST(test_struct_layouts);
     RUN_TEST(test_utf8_copy_truncation);
     RUN_TEST(test_ovln_payload_packing);

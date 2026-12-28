@@ -785,6 +785,7 @@ static bool handle_auth_status(int status) {
         bool manual = g_using_manual_token;
         u64 age = (now >= g_token_obtained_ms) ? (now - g_token_obtained_ms) : 0;
         g_cache.status.authenticated = 0;
+        opmsg_community_advance(&g_cache.community, NULL);
         g_cache.status.last_error = OPMSG_ERR_NOT_AUTHENTICATED;
         memset(g_cfg.token, 0, sizeof(g_cfg.token));
         mutexUnlock(&g_lock);
@@ -962,6 +963,7 @@ static OpmsgHttpResult poll_events(const OpmsgConfig *cfg, bool seed_only, bool 
     }
     if (resp.status == 204 || resp.status == 304) {
         mutexLock(&g_lock);
+        opmsg_community_advance(&g_cache.community, NULL);
         if (seed_only) g_cache.seeded = true;
         g_cache.status.last_error = OPMSG_OK;
         mutexUnlock(&g_lock);
@@ -977,10 +979,11 @@ static OpmsgHttpResult poll_events(const OpmsgConfig *cfg, bool seed_only, bool 
     size_t count = 0;
     char new_latest[OPMSG_ID_MAX];
     int32_t unread_count = -1;
+    OpmsgCommunitySignal community;
     if (!opmsg_parse_events_json(
             resp.body, resp.body_len,
             g_tmp_events, OPMSG_MAX_EVENTS, &count,
-            new_latest, sizeof(new_latest), &unread_count)) {
+            new_latest, sizeof(new_latest), &unread_count, &community)) {
         mutexLock(&g_lock);
         g_cache.status.last_error = OPMSG_ERR_PARSE;
         mutexUnlock(&g_lock);
@@ -1025,6 +1028,9 @@ static OpmsgHttpResult poll_events(const OpmsgConfig *cfg, bool seed_only, bool 
     if (unread_count >= 0) {
         g_cache.status.unread_count = (uint32_t)unread_count;
     }
+    bool eligible = !g_using_manual_token && !g_profile_changed &&
+                    g_cache.status.authenticated && strcmp(cfg->token, g_cfg.token) == 0;
+    bool notify_community = opmsg_community_advance(&g_cache.community, eligible ? &community : NULL);
     if (seed_only) {
         g_cache.seeded = true;
     }
@@ -1032,6 +1038,7 @@ static OpmsgHttpResult poll_events(const OpmsgConfig *cfg, bool seed_only, bool 
     mutexUnlock(&g_lock);
 
     if (!seed_only) {
+        if (notify_community) send_dm_toast("OpenPak Community", "New message", 0);
         for (size_t i = 0; i < count; i++) {
             if (notify_mask[i]) {
                 send_dm_toast(
@@ -1084,6 +1091,9 @@ static void poller_thread_main(void *arg) {
         }
 
         if (!authed) {
+            mutexLock(&g_lock);
+            opmsg_community_advance(&g_cache.community, NULL);
+            mutexUnlock(&g_lock);
             g_refresh_requested = false;
             opmsg_http_exit();
             u64 cur = now_ms();
@@ -1100,6 +1110,7 @@ static void poller_thread_main(void *arg) {
 
         if (!is_network_connected()) {
             mutexLock(&g_lock);
+            opmsg_community_advance(&g_cache.community, NULL);
             g_cache.status.connected = 0;
             g_cache.status.last_error = OPMSG_ERR_OFFLINE;
             mutexUnlock(&g_lock);
@@ -1164,6 +1175,11 @@ static void poller_thread_main(void *arg) {
 
         bool any_new = false;
         OpmsgHttpResult hr = poll_events(&g_poll_cfg, false, &any_new);
+        if (hr != OPMSG_HTTP_OK && hr != OPMSG_HTTP_CANCELLED) {
+            mutexLock(&g_lock);
+            opmsg_community_advance(&g_cache.community, NULL);
+            mutexUnlock(&g_lock);
+        }
         if (hr == OPMSG_HTTP_OK && any_new) {
             fetch_conversations(&g_poll_cfg);
         } else if (hr == OPMSG_HTTP_TIMEOUT) {

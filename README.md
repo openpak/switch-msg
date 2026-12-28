@@ -68,3 +68,25 @@ AGPL-3.0-only, see [LICENSE](LICENSE).
 The Switch Discord module can request a generic native alert using a payload-free `opmsg` command 8. The caller supplies no sender, preview, account identifier or credentials. Any local client with service access can request this fixed notice. The IPC handler coalesces requests within three seconds. Native notifications share a serialized sender with OpenPak chat. Discord alerts do not enter the OpenPak conversation cache and do not require the OpenPak overlay.
 
 Build with a libnx revision including `switch/services/ovln.h` (tested with 846b36ed45ee65afaafc683edc77cb115b58c689). Hardware notification delivery and Game Cards launching remain unverified.
+
+## Experimental Community DM alerts
+
+The device-token poll accepts an optional top-level `community_dm` string
+on successful events responses, including idle responses. The format is
+`<grant>:<sequence>:<notify>`. The grant is a random 32-character lowercase
+hex identifier scoped to the linked account, console and permission epoch.
+Rotate it on relinking, revocation or renewed consent. It conveys no authority.
+The sequence is a monotonically increasing unsigned counter encoded as 16
+lowercase hex digits. Use `1` for a new eligible unread DM and `0` for
+a silent advance. Never include a sender, conversation ID or message.
+
+The server must check the current device grant and opt-in at response time,
+suppress muted, blocked and read messages, and omit the field on denial or
+lookup failure. The first snapshot of each grant seeds silently. Later
+advances coalesce to at most one generic OpenPak Community alert per poll.
+Missing or invalid snapshots, auth loss and failed polls clear the in-memory
+cursor. Manual token overrides cannot enable alerts. The existing message
+cache, IPC and applet profile remain independent.
+
+This is client support only. The current events server omits the field.
+Background delivery requires backend integration and hardware testing.

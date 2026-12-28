@@ -23,7 +23,12 @@ typedef struct OpmsgConfig {
     char     base_path[OPMSG_URL_MAX];
     uint16_t port;
     char     token[OPMSG_TOKEN_MAX];
+    char     community_key[65]; /* Populated only on the poller copy. */
 } OpmsgConfig;
+
+bool opmsg_load_installation(const char *file, char key[65]);
+bool opmsg_installation_current(const char *file, const char key[65]);
+bool opmsg_attach_installation(const OpmsgConfig *cfg, const char *method, const char *path);
 
 typedef struct OpmsgEvent {
     char     message_id[OPMSG_ID_MAX];

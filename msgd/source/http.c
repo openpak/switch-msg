@@ -205,6 +205,7 @@ OpmsgHttpResult opmsg_http_request(
             cfg->host, bearer
         );
     } else {
+        bool attach = !bearer_override && opmsg_attach_installation(cfg, method, path_and_query);
         req_len = snprintf(
             g_req, sizeof(g_req),
             "%s %s%s HTTP/1.1\r\n"
@@ -213,9 +214,12 @@ OpmsgHttpResult opmsg_http_request(
             "Accept: application/json\r\n"
             "Accept-Encoding: identity\r\n"
             "Authorization: Bearer %s\r\n"
+            "%s%s%s"
             "Connection: close\r\n\r\n",
             method, cfg->base_path, path_and_query,
-            cfg->host, bearer
+            cfg->host, bearer,
+            attach ? "X-OpenPak-Community-Installation: " : "",
+            attach ? cfg->community_key : "", attach ? "\r\n" : ""
         );
     }
 

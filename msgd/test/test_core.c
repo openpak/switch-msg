@@ -1,3 +1,6 @@
+#define _POSIX_C_SOURCE 200809L
+#include <stdlib.h>
+#include <unistd.h>
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -563,7 +566,44 @@ static void test_community_poll(void) {
 #undef SNAP
 #undef GRANT
 
+static void test_community_installation(void) {
+    char file[4096];
+    const char *dir = getenv("TMPDIR");
+    int n = snprintf(file, sizeof(file), "%s/alerts-XXXXXX", dir && dir[0] ? dir : ".");
+    assert(n > 0 && (size_t)n < sizeof(file));
+    int fd = mkstemp(file);
+    assert(fd >= 0);
+    OpmsgConfig cfg;
+    opmsg_config_set_default(&cfg);
+    const char *poll = "/_openpak/chat/events?timeout=20s";
+    assert(!opmsg_load_installation(file, cfg.community_key));
+    assert(!opmsg_attach_installation(&cfg, "GET", poll));
+    char key[64];
+    memset(key, 'a', sizeof(key));
+    assert(write(fd, key, sizeof(key)) == 64);
+    assert(opmsg_load_installation(file, cfg.community_key));
+    assert(opmsg_installation_current(file, cfg.community_key));
+    assert(opmsg_attach_installation(&cfg, "GET", poll));
+    assert(!opmsg_attach_installation(&cfg, "GET", "/_openpak/chat/conversations"));
+    assert(!opmsg_attach_installation(&cfg, "POST", poll));
+    assert(!opmsg_attach_installation(&cfg, "GET", "/_openpak/chat/events?x=1\r\n"));
+    cfg.port = 444;
+    assert(!opmsg_attach_installation(&cfg, "GET", poll));
+    cfg.port = 443;
+    strcpy(cfg.host, "example.org");
+    assert(!opmsg_attach_installation(&cfg, "GET", poll));
+    assert(pwrite(fd, "b", 1, 0) == 1);
+    assert(!opmsg_installation_current(file, cfg.community_key));
+    assert(pwrite(fd, "\n", 1, 0) == 1);
+    assert(!opmsg_load_installation(file, cfg.community_key));
+    assert(pwrite(fd, "a", 1, 0) == 1 && write(fd, "a", 1) == 1);
+    assert(!opmsg_load_installation(file, cfg.community_key));
+    assert(close(fd) == 0 && remove(file) == 0);
+    assert(!opmsg_load_installation(file, cfg.community_key));
+}
+
 int main(void) {
+    RUN_TEST(test_community_installation);
     RUN_TEST(test_community_poll);
     RUN_TEST(test_struct_layouts);
     RUN_TEST(test_utf8_copy_truncation);

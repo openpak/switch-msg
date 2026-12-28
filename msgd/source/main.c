@@ -925,11 +925,20 @@ static void drain_send_queue(const OpmsgConfig *cfg) {
     }
 }
 
-static OpmsgHttpResult poll_events(const OpmsgConfig *cfg, bool seed_only, bool *out_any_new) {
+#define COMMUNITY_PROFILE_PATH "sdmc:/config/openpak-community.session"
+#define COMMUNITY_KEY_PATH COMMUNITY_PROFILE_PATH ".alerts"
+
+static bool community_profile_present(void) {
+    struct stat st;
+    return stat(COMMUNITY_PROFILE_PATH, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
+}
+
+static OpmsgHttpResult poll_events(OpmsgConfig *cfg, bool seed_only, bool *out_any_new) {
     if (out_any_new) *out_any_new = false;
 
     char latest[OPMSG_ID_MAX];
     mutexLock(&g_lock);
+    bool device = !g_using_manual_token && !g_profile_changed;
     memcpy(latest, g_cache.status.latest_id, sizeof(latest));
     mutexUnlock(&g_lock);
 
@@ -952,9 +961,15 @@ static OpmsgHttpResult poll_events(const OpmsgConfig *cfg, bool seed_only, bool 
 
     uint32_t timeout_ms = seed_only ? 10000U : 25000U;
     OpmsgHttpResponse resp;
+    if (device && !strcmp(cfg->base_url, OPMSG_DEFAULT_BASE_URL) && community_profile_present())
+        opmsg_load_installation(COMMUNITY_KEY_PATH, cfg->community_key);
     OpmsgHttpResult hr = opmsg_http_request(
         cfg, "GET", path, NULL, 0, NULL, NULL, timeout_ms, seed_only ? NULL : &g_wake_poller, &resp
     );
+    /* Discard an in-flight alert when the applet disabled or rotated its key. */
+    bool registered = hr == OPMSG_HTTP_OK &&
+        opmsg_installation_current(COMMUNITY_KEY_PATH, cfg->community_key) && community_profile_present();
+    memset(cfg->community_key, 0, sizeof(cfg->community_key));
     if (hr != OPMSG_HTTP_OK) {
         return hr;
     }
@@ -1028,7 +1043,7 @@ static OpmsgHttpResult poll_events(const OpmsgConfig *cfg, bool seed_only, bool 
     if (unread_count >= 0) {
         g_cache.status.unread_count = (uint32_t)unread_count;
     }
-    bool eligible = !g_using_manual_token && !g_profile_changed &&
+    bool eligible = registered && !g_using_manual_token && !g_profile_changed &&
                     g_cache.status.authenticated && strcmp(cfg->token, g_cfg.token) == 0;
     bool notify_community = opmsg_community_advance(&g_cache.community, eligible ? &community : NULL);
     if (seed_only) {

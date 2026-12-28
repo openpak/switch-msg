@@ -612,6 +612,37 @@ static bool j_read_u64_flex(JsonCur *c, uint64_t *out) {
 
 /* ---- Config & quick replies ------------------------------------------------------------ */
 
+static bool valid_installation(const char key[65]) {
+    return key[64] == 0 && strspn(key, "0123456789abcdef") == 64;
+}
+
+bool opmsg_load_installation(const char *file, char key[65]) {
+    memset(key, 0, 65);
+    FILE *f = fopen(file, "rb");
+    if (!f) return false;
+    size_t n = fread(key, 1, 65, f);
+    bool ok = n == 64 && !ferror(f) && valid_installation(key);
+    fclose(f);
+    if (!ok) memset(key, 0, 65);
+    return ok;
+}
+
+bool opmsg_installation_current(const char *file, const char key[65]) {
+    char current[65];
+    bool same = key[0] && opmsg_load_installation(file, current) &&
+                !memcmp(current, key, sizeof(current));
+    memset(current, 0, sizeof(current));
+    return same;
+}
+
+bool opmsg_attach_installation(const OpmsgConfig *cfg, const char *method, const char *path) {
+    static const char prefix[] = "/_openpak/chat/events?";
+    return valid_installation(cfg->community_key) && !strcmp(method, "GET") &&
+           !strncmp(path, prefix, sizeof(prefix)-1) && !strpbrk(path, "\r\n") &&
+           !strcmp(cfg->base_url, OPMSG_DEFAULT_BASE_URL) && !cfg->base_path[0] &&
+           cfg->port == 443 && !strcmp(cfg->host, "lp1.nso.nintendo.net");
+}
+
 void opmsg_config_set_default(OpmsgConfig *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));

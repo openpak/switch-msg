@@ -88,5 +88,15 @@ Missing or invalid snapshots, auth loss and failed polls clear the in-memory
 cursor. Manual token overrides cannot enable alerts. The existing message
 cache, IPC and applet profile remain independent.
 
-This is client support only. The current events server omits the field.
-Background delivery requires backend integration and hardware testing.
+After applet opt-in, the poller reads exactly 64 lowercase hex characters
+from `sdmc:/config/openpak-community.session.alerts`. This is a separate
+unencrypted installation secret. Keep FTPd closed and protect the SD card.
+The poller checks the encrypted profile file exists without opening it.
+Only a device-token GET to the default events route carries the
+`X-OpenPak-Community-Installation` header. The poller rechecks the key
+after the response and discards the signal on removal or rotation.
+Manual token and alternate host configurations skip this registration.
+
+The server adapter and Fluxer consent provider must both be enabled.
+Gameplay delivery remains unverified. Never install a boot module as
+part of an applet-only update.

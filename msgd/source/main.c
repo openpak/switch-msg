@@ -1146,12 +1146,18 @@ static OpmsgHttpResult poll_events_once(OpmsgConfig *cfg, bool seed_only, bool *
         }
         for (size_t i = 0; i < count; i++) {
             if (notify_mask[i]) {
-                if (!poll_can_notify(cfg, player, device, false)) break;
-                send_dm_toast(
-                    g_tmp_events[i].from_username,
-                    g_tmp_events[i].preview,
-                    g_tmp_events[i].from_nsa_id
-                );
+                /* A queued preview can outlive the session while waiting for the sender. */
+                mutexLock(&g_toast_lock);
+                bool deliver = ensure_ovln_sender() && poll_can_notify(cfg, player, device, false);
+                if (deliver) {
+                    send_dm_toast_locked(
+                        g_tmp_events[i].from_username,
+                        g_tmp_events[i].preview,
+                        g_tmp_events[i].from_nsa_id
+                    );
+                }
+                mutexUnlock(&g_toast_lock);
+                if (!deliver) break;
             }
         }
     }

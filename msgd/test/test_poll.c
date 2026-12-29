@@ -15,6 +15,7 @@ static OpmsgConfig g_cfg;
 static OpmsgEvent g_tmp_events[OPMSG_MAX_EVENTS];
 static bool g_profile_changed, g_using_manual_token, g_wake_poller;
 static int opened, sent;
+static bool switched;
 static int checks_after_response;
 static bool community_test, expect_proof;
 static enum { KEEP, REVOKE, ROTATE, FORGET, PLAYER_CHANGED, SESSION_ENDED } late;
@@ -25,7 +26,8 @@ static unsigned sequence;
 #define TEST_KEY "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 static enum {
     NORMAL, CHANGE_AFTER_FIRST, PIN_DURING_POLL, SIGN_OUT, MULTIPLE_PLAYERS,
-    PIN_AFTER_FIRST, LOOKUP_FAILED, TOKEN_CHANGED
+    PIN_AFTER_FIRST, LOOKUP_FAILED, TOKEN_CHANGED,
+    CHANGE_AT_SENDER, SIGN_OUT_AT_SENDER, CHANGE_AT_SECOND_SENDER
 } scenario;
 #define mutexLock(x) ((void)0)
 #define mutexUnlock(x) ((void)0)
@@ -40,7 +42,7 @@ static int playing_user(AccountUid *out) {
         if (late == FORGET) assert(remove(PROFILE) == 0);
     }
     *out = g_active_uid;
-    if (scenario == CHANGE_AFTER_FIRST && sent) out->uid[0]++;
+    if (switched || (scenario == CHANGE_AFTER_FIRST && sent)) out->uid[0]++;
     return opened;
 }
 static bool still_playing(AccountUid player) {
@@ -48,7 +50,7 @@ static bool still_playing(AccountUid player) {
     return playing_user(&current) == 1 && uid_eq(current,player);
 }
 static bool handle_auth_status(int status) { return status == 200; }
-static void send_dm_toast(const char *name, const char *preview, uint64_t id) {
+static void send_dm_toast_locked(const char *name, const char *preview, uint64_t id) {
     if (community_test) {
         assert(!strcmp(name, "OpenPak Community"));
         assert(!strcmp(preview, "New message") && id == 0);
@@ -56,8 +58,9 @@ static void send_dm_toast(const char *name, const char *preview, uint64_t id) {
     sent++;
     if (scenario == PIN_AFTER_FIRST) g_profile_changed = true;
 }
-#define send_dm_toast_locked send_dm_toast
 static bool ensure_ovln_sender(void) {
+    if (scenario == CHANGE_AT_SENDER || (scenario == CHANGE_AT_SECOND_SENDER && sent)) switched = true;
+    if (scenario == SIGN_OUT_AT_SENDER) g_cache.status.authenticated = false;
     if (late == PLAYER_CHANGED) opened = 2;
     if (late == SESSION_ENDED) g_cache.status.authenticated = false;
     return true;
@@ -163,22 +166,25 @@ static void test_community_delivery(void) {
 }
 
 int main(void) {
-    for (scenario = NORMAL; scenario <= TOKEN_CHANGED; ++scenario) {
+    for (scenario = NORMAL; scenario <= CHANGE_AT_SECOND_SENDER; ++scenario) {
         memset(&g_cache,0,sizeof(g_cache));
         g_cache.status.authenticated = true;
         g_cache.seeded = true;
         g_profile_changed = false;
         opened = 1;
+        switched = false;
         sent = 0;
         strcpy(g_cfg.token,"test");
         OpmsgConfig cfg = g_cfg;
         poll_events(&cfg,false,NULL);
 
         if (scenario == NORMAL) assert(sent == 2);
-        else if (scenario == CHANGE_AFTER_FIRST || scenario == PIN_AFTER_FIRST) assert(sent == 1);
+        else if (scenario == CHANGE_AFTER_FIRST || scenario == PIN_AFTER_FIRST || scenario == CHANGE_AT_SECOND_SENDER) assert(sent == 1);
         else assert(sent == 0);
-        if (!sent) assert(!g_cache.status.latest_id[0]);
+        if (scenario >= CHANGE_AT_SENDER) assert(!strcmp(g_cache.status.latest_id, "b"));
+        else if (!sent) assert(!g_cache.status.latest_id[0]);
     }
+    switched = false;
     test_community_delivery();
     puts("PASS delayed polls and mid-batch player changes");
 }

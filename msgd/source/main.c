@@ -958,13 +958,37 @@ static void drain_send_queue(const OpmsgConfig *cfg) {
 }
 
 #define COMMUNITY_PROFILE_PATH "sdmc:/config/openpak-community.session"
+/* Caller holds g_lock. A pin request invalidates an outstanding poll even
+ * before the next account refresh changes g_active_uid. */
+static bool poll_current(const OpmsgConfig *cfg, AccountUid player) {
+    return !g_profile_changed && g_cache.status.authenticated &&
+           uid_eq(player, g_active_uid) && !strcmp(cfg->token, g_cfg.token);
+}
+
+static bool poll_can_notify(const OpmsgConfig *cfg, AccountUid player, bool device, bool community) {
+    if (device) {
+        AccountUid current = {0};
+        int opened = playing_user(&current);
+        /* Ordinary chat also supports a selected profile outside a game. */
+        if (opened == 0 ? community : (opened != 1 || !uid_eq(current, player))) return false;
+    }
+    mutexLock(&g_lock);
+    bool valid = poll_current(cfg, player);
+    mutexUnlock(&g_lock);
+    return valid;
+}
+
 static OpmsgHttpResult poll_events(OpmsgConfig *cfg, bool seed_only, bool *out_any_new) {
     if (out_any_new) *out_any_new = false;
 
     char latest[OPMSG_ID_MAX];
     mutexLock(&g_lock);
     AccountUid player = g_active_uid;
-    bool device = !g_using_manual_token && !g_profile_changed && accountUidIsValid(&player);
+    if (!poll_current(cfg, player)) {
+        mutexUnlock(&g_lock);
+        return OPMSG_HTTP_CANCELLED;
+    }
+    bool device = !g_using_manual_token && accountUidIsValid(&player);
     memcpy(latest, g_cache.status.latest_id, sizeof(latest));
     mutexUnlock(&g_lock);
 
@@ -1056,6 +1080,11 @@ static OpmsgHttpResult poll_events(OpmsgConfig *cfg, bool seed_only, bool *out_a
     memset(notify_mask, 0, sizeof(notify_mask));
 
     mutexLock(&g_lock);
+    if (!poll_current(cfg, player)) {
+        opmsg_community_advance(&g_cache.community, NULL);
+        mutexUnlock(&g_lock);
+        return OPMSG_HTTP_CANCELLED;
+    }
     for (size_t i = 0; i < count; i++) {
         if (seed_only) {
             opmsg_cache_mark_seen(&g_cache, g_tmp_events[i].message_id);
@@ -1089,8 +1118,7 @@ static OpmsgHttpResult poll_events(OpmsgConfig *cfg, bool seed_only, bool *out_a
     if (unread_count >= 0) {
         g_cache.status.unread_count = (uint32_t)unread_count;
     }
-    bool eligible = registered && uid_eq(player, g_active_uid) && !g_using_manual_token && !g_profile_changed &&
-                    g_cache.status.authenticated && strcmp(cfg->token, g_cfg.token) == 0;
+    bool eligible = registered && !g_using_manual_token;
     bool notify_community = opmsg_community_advance(&g_cache.community, eligible ? &community : NULL);
     if (seed_only) {
         g_cache.seeded = true;
@@ -1099,9 +1127,10 @@ static OpmsgHttpResult poll_events(OpmsgConfig *cfg, bool seed_only, bool *out_a
     mutexUnlock(&g_lock);
 
     if (!seed_only) {
-        if (notify_community && still_playing(player)) send_dm_toast("OpenPak Community", "New message", 0);
+        if (notify_community && poll_can_notify(cfg, player, device, true)) send_dm_toast("OpenPak Community", "New message", 0);
         for (size_t i = 0; i < count; i++) {
             if (notify_mask[i]) {
+                if (!poll_can_notify(cfg, player, device, false)) break;
                 send_dm_toast(
                     g_tmp_events[i].from_username,
                     g_tmp_events[i].preview,

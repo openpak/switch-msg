@@ -101,3 +101,8 @@ test:
 		-I../include -Isource \
 		-o $(TESTDIR)/test_core test/test_core.c source/core.c
 	$(TESTDIR)/test_core
+	sed '/^#include <switch.h>/d' source/http.h > $(TESTDIR)/poll_http.h
+	awk '/^static bool poll_current\(/{copy=1} /^static OpmsgHttpResult poll_events\(/{poll=1} copy{print} poll && /^}/{exit}' source/main.c > $(TESTDIR)/poll.inc
+	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+		-I../include -Isource -I$(TESTDIR) -o $(TESTDIR)/test_poll test/test_poll.c source/core.c
+	$(TESTDIR)/test_poll

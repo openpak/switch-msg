@@ -97,7 +97,15 @@ unencrypted installation secret. Keep FTPd closed and protect the SD card.
 The poller checks the encrypted profile file exists without opening it.
 Only a device-token GET to the default events route carries the
 `X-OpenPak-Community-Installation` header. The poller rechecks the key
-after the response and discards the signal on removal or rotation.
+after the response and again after acquiring the notification sender and
+checking the current player. It discards the signal on removal or rotation,
+clears the cursor and seeds the next eligible snapshot silently. A notification
+already submitted to the system cannot be recalled.
+
+Run `make test` to exercise the production polling code with synthetic player
+and transport responses, temporary registration files and a test sender.
+The harness checks silent initialization, repeat suppression, generic alerts,
+inactive and multiple players, manual overrides, sign-out and late revocation.
 Manual token and alternate host configurations skip this registration.
 
 The server adapter and Fluxer consent provider must both be enabled.

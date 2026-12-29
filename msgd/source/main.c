@@ -213,13 +213,8 @@ static bool ensure_ovln_sender(void) {
     return g_ovln_ok;
 }
 
-static void send_dm_toast(const char *from_username, const char *preview, uint64_t from_nsa_id) {
-    mutexLock(&g_toast_lock);
-    if (!ensure_ovln_sender()) {
-        mutexUnlock(&g_toast_lock);
-        return;
-    }
-
+/* Caller holds g_toast_lock and has opened the sender. */
+static void send_dm_toast_locked(const char *from_username, const char *preview, uint64_t from_nsa_id) {
     OpmsgOvlnPayload payload;
     opmsg_build_ovln_payload(&payload, from_username, preview, from_nsa_id, &g_ovln_seq);
 
@@ -235,10 +230,15 @@ static void send_dm_toast(const char *from_username, const char *preview, uint64
     opt.overflow_option = OvlnOverflowOption_RemoveFront;
 
     Result rc = ovlnsndSend(&g_ovln_sender, opt, &msg);
-    mutexUnlock(&g_toast_lock);
     if (R_FAILED(rc)) {
         lg("ovlnsndSend failed rc=0x%x", rc);
     }
+}
+
+static void send_dm_toast(const char *from_username, const char *preview, uint64_t from_nsa_id) {
+    mutexLock(&g_toast_lock);
+    if (ensure_ovln_sender()) send_dm_toast_locked(from_username, preview, from_nsa_id);
+    mutexUnlock(&g_toast_lock);
 }
 
 /* ---- acc:u1 BAAS & config loading (poller thread only) --------------------------------- */
@@ -978,7 +978,13 @@ static bool poll_can_notify(const OpmsgConfig *cfg, AccountUid player, bool devi
     return valid;
 }
 
-static OpmsgHttpResult poll_events(OpmsgConfig *cfg, bool seed_only, bool *out_any_new) {
+static bool registration_current(const uint8_t hash[32], const char *path, const char key[65]) {
+    char current[128];
+    return opmsg_alert_path(COMMUNITY_PROFILE_PATH, hash, current, sizeof(current)) &&
+           !strcmp(path, current) && opmsg_installation_current(path, key);
+}
+
+static OpmsgHttpResult poll_events_once(OpmsgConfig *cfg, bool seed_only, bool *out_any_new) {
     if (out_any_new) *out_any_new = false;
 
     char latest[OPMSG_ID_MAX];
@@ -1011,7 +1017,7 @@ static OpmsgHttpResult poll_events(OpmsgConfig *cfg, bool seed_only, bool *out_a
 
     uint32_t timeout_ms = seed_only ? 10000U : 25000U;
     OpmsgHttpResponse resp;
-    char key_path[128], current_path[128];
+    char key_path[128];
     uint8_t hash[32];
     memset(cfg->community_key, 0, sizeof(cfg->community_key));
     bool loaded = false;
@@ -1025,9 +1031,7 @@ static OpmsgHttpResult poll_events(OpmsgConfig *cfg, bool seed_only, bool *out_a
     );
     /* Discard an in-flight alert when the applet disabled or rotated its key. */
     bool registered = hr == OPMSG_HTTP_OK && loaded &&
-        opmsg_alert_path(COMMUNITY_PROFILE_PATH, hash, current_path, sizeof(current_path)) &&
-        !strcmp(key_path, current_path) && opmsg_installation_current(key_path, cfg->community_key);
-    memset(cfg->community_key, 0, sizeof(cfg->community_key));
+        registration_current(hash, key_path, cfg->community_key);
     if (hr != OPMSG_HTTP_OK) {
         return hr;
     }
@@ -1127,7 +1131,19 @@ static OpmsgHttpResult poll_events(OpmsgConfig *cfg, bool seed_only, bool *out_a
     mutexUnlock(&g_lock);
 
     if (!seed_only) {
-        if (notify_community && poll_can_notify(cfg, player, device, true)) send_dm_toast("OpenPak Community", "New message", 0);
+        if (notify_community) {
+            /* Waiting for the sender and looking up the player can both yield.
+             * Check consent after both, before handing anything to the system. */
+            mutexLock(&g_toast_lock);
+            bool deliver = ensure_ovln_sender() && poll_can_notify(cfg, player, device, true) &&
+                           registration_current(hash, key_path, cfg->community_key);
+            mutexLock(&g_lock);
+            deliver = deliver && poll_current(cfg, player);
+            if (!deliver) opmsg_community_advance(&g_cache.community, NULL);
+            mutexUnlock(&g_lock);
+            if (deliver) send_dm_toast_locked("OpenPak Community", "New message", 0);
+            mutexUnlock(&g_toast_lock);
+        }
         for (size_t i = 0; i < count; i++) {
             if (notify_mask[i]) {
                 if (!poll_can_notify(cfg, player, device, false)) break;
@@ -1142,6 +1158,12 @@ static OpmsgHttpResult poll_events(OpmsgConfig *cfg, bool seed_only, bool *out_a
 
     if (out_any_new) *out_any_new = any_new;
     return OPMSG_HTTP_OK;
+}
+
+static OpmsgHttpResult poll_events(OpmsgConfig *cfg, bool seed_only, bool *out_any_new) {
+    OpmsgHttpResult result = poll_events_once(cfg, seed_only, out_any_new);
+    memset(cfg->community_key, 0, sizeof(cfg->community_key));
+    return result;
 }
 
 static void poller_thread_main(void *arg) {

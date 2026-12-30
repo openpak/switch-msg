@@ -196,7 +196,7 @@ static bool ensure_ovln_sender(void) {
     if (g_ovln_ok) return true;
     if (!g_ovln_inited) {
         Result rc = ovlnsndInitialize();
-        if (R_FAILED(rc)) return false;
+        if (R_FAILED(rc)) { lg("notification service failed rc=0x%x", rc); return false; }
         g_ovln_inited = true;
     }
 
@@ -211,7 +211,7 @@ static bool ensure_ovln_sender(void) {
     Result rc = ovlnsndOpenSender(&g_ovln_sender, &src, attr);
     if (R_SUCCEEDED(rc)) {
         g_ovln_ok = true;
-    }
+    } else { lg("notification sender failed rc=0x%x", rc); }
     return g_ovln_ok;
 }
 
@@ -1279,7 +1279,15 @@ static OpmsgHttpResult poll_events_once(OpmsgConfig *cfg, bool seed_only, bool *
             deliver = deliver && poll_current(cfg, player);
             if (!deliver) opmsg_community_advance(&g_cache.community, NULL);
             mutexUnlock(&g_lock);
-            if (deliver) send_dm_toast_locked("OpenPak Community", "New message", 0);
+            if (deliver) {
+                OpmsgEvent detail = {0};
+                if (cfg->home_registration && opmsg_home_preview(resp.body, resp.body_len, &detail)) {
+                    send_dm_toast_locked(detail.from_username, detail.preview, detail.from_nsa_id);
+                    memset(&detail, 0, sizeof(detail));
+                } else {
+                    send_dm_toast_locked("OpenPak Chat", "New message", 0);
+                }
+            }
             mutexUnlock(&g_toast_lock);
         }
         for (size_t i = 0; i < count; i++) {

@@ -13,7 +13,7 @@ OpenPak's Nintendo Switch background messaging sysmodule, Tesla/Ultrahand compan
 
 - **`openpak-msgd` (`msgd/`):**
   - Long-polls `/_openpak/chat/events?after_id=<id>&timeout=20s` over `libnx` `ssl` + `bsd:u` (seeds `latest_id` with `timeout=0` on startup so old messages never fire stale toasts).
-  - Emits native `overlayDisp` top-left notifications via `ovln:snd` (source `"overlay"`, tag `10001`, `0x50` bytes: NUL-terminated UTF-8 username in `0x00..0x3F`, little-endian `u64` `nsa_id` in `0x48..0x4F`, with an incrementing fallback counter when `nsa_id` is `0`). Ordinary chat toasts can include a short preview. Community alerts are generic. The poller checks the selected profile and session before caching events and again after acquiring the notification sender for each toast, including within a batch. A player change or sign-out at that point drops pending previews without rewinding the event cursor.
+  - Emits native `overlayDisp` top-left notifications via `ovln:snd` (source `"overlay"`, tag `10001`, `0x50` bytes: NUL-terminated UTF-8 username in `0x00..0x3F`, little-endian `u64` `nsa_id` in `0x48..0x4F`, with an incrementing fallback counter when `nsa_id` is `0`). Ordinary chat toasts can include a short preview. HOME alerts request an eligible sender name, preview and avatar ID. The poller checks the selected profile and session before caching events and again after acquiring the notification sender for each toast, including within a batch. A player change or sign-out at that point drops pending previews without rewinding the event cursor.
   - Serves the `"opmsg"` CMIF IPC service (up to 4 concurrent sessions) backed by an in-memory cache of up to 10 conversations and 16 messages per thread.
   - Authenticates automatically via `acc:u1` (`AccountServiceType_System`): enumerates local profiles, checks BAAS link status, fetches the selected profile's `id_token`, and exchanges it at `POST /_openpak/chat/device-token` for a scoped `chat:dm` RS256 bearer token (refreshed every 12 hours or on HTTP `401`). During play the single open player takes priority over an IPC pin. Outside gameplay auto mode picks the sole linked profile or follows `accountGetLastOpenedUser()` when multiple linked profiles exist; clients may pin a specific profile via IPC.
   - Supports an optional `msg_token.json` override (a non-empty `token` overrides `acc:u1` login; an empty/omitted `token` still allows overriding `base_url` for staging servers). Raw tokens are never logged.
@@ -78,12 +78,12 @@ hex identifier scoped to the linked account, console and permission epoch.
 Rotate it on relinking, revocation or renewed consent. It conveys no authority.
 The sequence is a monotonically increasing unsigned counter encoded as 16
 lowercase hex digits. Use `1` for a new eligible unread DM and `0` for
-a silent advance. Never include a sender, conversation ID or message.
+a silent advance. Keep sender and preview data out of this cursor.
 
-The server must check the current device grant and opt-in at response time,
+The server must check the current player link or standalone grant at response time,
 suppress muted, blocked and read messages, and omit the field on denial or
 lookup failure. The first snapshot of each grant seeds silently. Later
-advances coalesce to at most one generic OpenPak Community alert per poll.
+advances coalesce to at most one OpenPak Chat alert per poll.
 Missing or invalid snapshots, auth loss and failed polls clear the in-memory
 cursor. Manual token overrides cannot enable alerts. The existing message
 cache, IPC and applet profile remain independent.
@@ -110,7 +110,13 @@ empty list, multiple users or player change suppresses delivery.
 ListOpenUsers can include applets, so test with other apps closed. A
 single open user is weaker evidence than a game-specific user list.
 The fallback suppresses ordinary sender and text previews and allows
-only generic Community alerts after the usual verification and opt-in.
+only verified Community DMs when one user is open. An applet can also
+open a user, so keep other apps closed. The HOME poll requests
+X-OpenPak-Chat-Preview: 1. Parse community_preview only after the player,
+installation and session checks. The native notification uses the sender
+name and a short second line, with from_nsa_id for the firmware avatar
+lookup. On a missing picture the firmware can show a silhouette.
+Anyone watching can see the text. No preview enters the IPC cache.
 A failure listing profiles on the main session still clears the cached
 profiles and reconnects on the next scheduled check.
 
@@ -119,19 +125,14 @@ transitions. The service distinguishes unavailable player lookup, multiple
 players, missing links, standalone priority, storage errors, unreadable keys
 and entropy failure. Repeated states are suppressed. A HOME key ready entry
 means local preparation succeeded. It does not confirm delivery to the server
-or player consent. Leave any damaged file in place for recovery and never
+or a successful first poll. Leave any damaged file in place for recovery and never
 share session or installation files. Earlier logs can contain nicknames.
 
-Opening Chat with a game suspended has frozen HOME during testing. Start
-a game with your linked player, wait one minute, save and close the game
-completely. For an experimental check, immediately open HOME
-Chat as that player and choose Alerts, then Turn on alerts. Only a single
-installation seen for this link within the last 90 seconds is eligible.
-The first authorized poll seeds silently. Use Turn off alerts to revoke
-the grant. Closing the browser leaves the preference active. Changing the
-account link requires fresh consent. A standalone registration takes priority,
-so turn it off before testing HOME alerts. During testing, keep the old
-exefs.nsp backed up and restore it from an SD reader if startup fails.
+Start an online game as one linked player. The first successful poll seeds
+silently. A new unread friend DM should alert automatically, without
+opening Chat. Save and close the game before opening HOME Chat to read it.
+Opening Chat with a suspended game has frozen HOME during testing.
+Back up exefs.nsp before replacing a boot module.
 
 ### Standalone applet
 
@@ -155,10 +156,10 @@ The harness checks silent initialization, repeat suppression, generic alerts,
 inactive and multiple players, manual overrides, sign-out and late revocation.
 It also feeds a simulated command 120 disconnect through the production
 fallback, profile selection and polling code. It verifies a silent baseline,
-one generic notification and suppression if a different player takes over
+one notification with a name, preview and avatar ID and suppression if a different player takes over
 during the request or while the notification sender opens.
 Manual token and alternate host configurations skip this registration.
 
-The server adapter and Fluxer consent provider must both be enabled.
+The server adapter and Fluxer alert provider must both be enabled.
 Gameplay delivery remains unverified. Never install a boot module as
 part of an applet-only update.

@@ -56,8 +56,10 @@ static bool still_playing(AccountUid player) {
 }
 static bool handle_auth_status(int status) { return status == 200; }
 static void send_dm_toast_locked(const char *name, const char *preview, uint64_t id) {
-    if (community_test) {
-        assert(!strcmp(name, "OpenPak Community"));
+    if (community_test && sequence >= 30) {
+        assert(!strcmp(name, "Sam") && !strcmp(preview, "Hello") && id == 42);
+    } else if (community_test) {
+        assert(!strcmp(name, "OpenPak Chat"));
         assert(!strcmp(preview, "New message") && id == 0);
     }
     sent++;
@@ -72,13 +74,14 @@ static bool ensure_ovln_sender(void) {
 }
 static OpmsgHttpResult respond(OpmsgHttpResponse *resp, const OpmsgConfig *cfg, const char *path) {
     if (community_test) {
-        static char json[192];
+        static char json[512];
         assert(opmsg_attach_installation(cfg, "GET", path) == expect_proof);
         assert(cfg->home_registration == (expect_proof && sequence >= 18));
         if (scenario == CHANGE_DURING_GAME_POLL) switched = true;
         checks_after_response = 0;
         snprintf(json, sizeof(json),
-                 "{\"events\":[],\"community_dm\":\"0123456789abcdef0123456789abcdef:%016x:1\"}", sequence);
+                 "{\"events\":[],\"community_dm\":\"0123456789abcdef0123456789abcdef:%016x:1\"%s}", sequence,
+                 sequence >= 30 ? ",\"community_preview\":{\"from_username\":\"Sam\",\"preview\":\"Hello\",\"from_nsa_id\":42}" : "");
         resp->status = 200;
         resp->body = json;
         resp->body_len = strlen(json);
@@ -151,7 +154,7 @@ static void test_community_delivery(void) {
     opened = 1;
     g_open_user_fallback = false;
     assert(poll_can_notify(&g_cfg, g_active_uid, true, false));
-    puts("PASS compatibility mode restricts delivery to generic single-player alerts");
+    puts("PASS compatibility mode restricts delivery to verified single-player Community alerts");
     community_poll(1, true, true, 0);
     community_poll(2, false, true, 1);
     community_poll(2, false, true, 1);

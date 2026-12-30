@@ -140,6 +140,7 @@ bool opmsg_parse_messages_json(
     OpmsgMessage *out, size_t max_out, size_t *out_count
 );
 
+bool opmsg_home_preview(const char *json, size_t len, OpmsgEvent *out);
 bool opmsg_parse_events_json(
     const char *json, size_t len,
     OpmsgEvent *out, size_t max_out, size_t *out_count,

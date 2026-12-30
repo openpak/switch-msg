@@ -218,7 +218,7 @@ OpmsgHttpResult opmsg_http_request(
             "Connection: close\r\n\r\n",
             method, cfg->base_path, path_and_query,
             cfg->host, bearer,
-            attach ? (cfg->home_registration ? "X-OpenPak-Community-Installation: home-" : "X-OpenPak-Community-Installation: ") : "",
+            attach ? (cfg->home_registration ? "X-OpenPak-Chat-Preview: 1\r\nX-OpenPak-Community-Installation: home-" : "X-OpenPak-Community-Installation: ") : "",
             attach ? cfg->community_key : "", attach ? "\r\n" : ""
         );
     }

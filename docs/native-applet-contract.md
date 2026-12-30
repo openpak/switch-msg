@@ -93,4 +93,4 @@ Endpoints:
 
 ## 4. Top-Left Notifications
 
-`openpak-msgd` owns native `ovln:snd` notifications (source `"overlay"`, tag `10001`, `0x50` bytes: UTF-8 `from_username` in bytes `0x00..0x3F`, little-endian `u64` `nsa_id` in bytes `0x48..0x4F`). Message bodies are intentionally excluded from toast payloads. The native applet does not need to emit `ovln:snd` messages itself; call `opmsgMarkRead()` when opening a thread to clear the local unread state.
+`openpak-msgd` owns native `ovln:snd` notifications (source `"overlay"`, tag `10001`, `0x50` bytes: UTF-8 `from_username` in bytes `0x00..0x3F`, little-endian `u64` `nsa_id` in bytes `0x48..0x4F`). Verified HOME friend DMs use the text slot for the sender and a short preview, and the sender ID for firmware avatar lookup. Standalone Community alerts remain generic. The native applet does not need to emit `ovln:snd` messages itself; call `opmsgMarkRead()` when opening a thread to clear the local unread state.

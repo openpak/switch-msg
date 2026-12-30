@@ -1124,6 +1124,26 @@ bool opmsg_community_advance(OpmsgCommunitySignal *cursor, const OpmsgCommunityS
     return same && next->notify;
 }
 
+/* Parse only after the active-player checks. Never copy a preview to the
+ * event cache, the cursor or the IPC response. */
+bool opmsg_home_preview(const char *json, size_t len, OpmsgEvent *out) {
+    if (!json || !out) return false;
+    JsonCur c = { json, len, 0, 0 };
+    if (!j_expect(&c, '{')) return false;
+    bool found = false;
+    do {
+        char key[32] = {0};
+        if (!j_read_string(&c, key, sizeof(key)) || !j_expect(&c, ':')) return false;
+        if (!strcmp(key, "community_preview")) {
+            if (found || !parse_one_event(&c, out)) return false;
+            found = true;
+        } else if (!j_skip_value(&c)) return false;
+    } while (j_expect(&c, ','));
+    if (!j_expect(&c, '}')) return false;
+    j_skip_ws(&c);
+    return c.pos == c.len && found && out->from_username[0] && out->preview[0];
+}
+
 bool opmsg_parse_events_json(
     const char *json, size_t len,
     OpmsgEvent *out, size_t max_out, size_t *out_count,

@@ -101,7 +101,9 @@ The poller prefixes this key with `home-` in the same private header, only
 while exactly one matching player is playing. Registration alone does not
 authorize alerts.
 
-After starting a game with your linked player, wait one minute. Open HOME
+Opening Chat with a game suspended has frozen HOME during testing. Start
+a game with your linked player, wait one minute, save and close the game
+completely. For an experimental check, immediately open HOME
 Chat as that player and choose Alerts, then Turn on alerts. Only a single
 installation seen for this link within the last 90 seconds is eligible.
 The first authorized poll seeds silently. Use Turn off alerts to revoke

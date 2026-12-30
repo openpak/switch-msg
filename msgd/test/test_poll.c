@@ -27,7 +27,7 @@ static unsigned sequence;
 static enum {
     NORMAL, CHANGE_AFTER_FIRST, PIN_DURING_POLL, SIGN_OUT, MULTIPLE_PLAYERS,
     PIN_AFTER_FIRST, LOOKUP_FAILED, TOKEN_CHANGED,
-    CHANGE_AT_SENDER, SIGN_OUT_AT_SENDER, CHANGE_AT_SECOND_SENDER
+    CHANGE_AT_SENDER, SIGN_OUT_AT_SENDER, CHANGE_AT_SECOND_SENDER, CHANGE_DURING_GAME_POLL
 } scenario;
 #define mutexLock(x) ((void)0)
 #define mutexUnlock(x) ((void)0)
@@ -36,7 +36,10 @@ static enum {
 #define COMMUNITY_PROFILE_PATH COMMUNITY_CONFIG_DIR "/player"
 static bool accountUidIsValid(AccountUid *a) { return a->uid[0] != 0; }
 static bool uid_eq(AccountUid a, AccountUid b) { return !memcmp(&a,&b,sizeof(a)); }
+static int read_playing_user(AccountUid *out);
+static bool use_game_lookup;
 static int playing_user(AccountUid *out) {
+    if (use_game_lookup) return read_playing_user(out);
     if (++checks_after_response == 2) {
         if (late == DELETE_HOME) assert(remove(PROFILE ".home") == 0);
         if (late == REVOKE) assert(remove(KEY) == 0);
@@ -72,6 +75,7 @@ static OpmsgHttpResult respond(OpmsgHttpResponse *resp, const OpmsgConfig *cfg, 
         static char json[192];
         assert(opmsg_attach_installation(cfg, "GET", path) == expect_proof);
         assert(cfg->home_registration == (expect_proof && sequence >= 18));
+        if (scenario == CHANGE_DURING_GAME_POLL) switched = true;
         checks_after_response = 0;
         snprintf(json, sizeof(json),
                  "{\"events\":[],\"community_dm\":\"0123456789abcdef0123456789abcdef:%016x:1\"}", sequence);
@@ -263,7 +267,7 @@ static Result query_open_users(unsigned command, AccountUid *users, bool *connec
     *connected = probe_connected;
     if (command == 3) {
         controls++;
-        if (control_users > 0) users[0] = g_pinned_uid;
+        if (control_users > 0) users[0] = use_game_lookup && !switched ? g_active_uid : g_pinned_uid;
         if (control_users > 1) users[1] = g_active_uid;
         return control_result;
     }
@@ -365,6 +369,50 @@ static void test_selection(void) {
     puts("PASS active player overrides pin, idle fallback, failed lookup, multiple and unlinked players");
 }
 
+/* Feed the real command-120 failure and command-3 result through selection,
+ * installation creation, the HTTP response and the last check before delivery. */
+static void test_game_fallback_delivery(void) {
+    char dir[] = "game-poll-XXXXXX";
+    assert(mkdtemp(dir) && !chdir(dir));
+    g_acc_inited = use_game_lookup = community_test = probe_connected = true;
+    g_profile_changed = switched = false;
+    before_pid = after_pid = 42;
+    probe_result = KERNELRESULT(ConnectionClosed);
+    control_result = 0;
+    control_users = 1;
+    linked_mask = 3;
+    scenario = NORMAL;
+    late = KEEP;
+    sent = 0;
+    memset(&g_cache, 0, sizeof(g_cache));
+    opmsg_config_set_default(&g_cfg);
+    strcpy(g_cfg.token, "test");
+    AccountUid target;
+    assert(refresh_profiles(false, &target, NULL) && uid_eq(target, g_active_uid));
+    assert(g_open_user_fallback && !uid_eq(target, g_pinned_uid));
+    g_cache.status.authenticated = true;
+    community_poll(30, true, true, 0);
+    community_poll(31, false, true, 1);
+    assert(!poll_can_notify(&g_cfg, target, true, false));
+
+    scenario = CHANGE_AT_SENDER;
+    community_poll(32, false, true, 1);
+    assert(!g_cache.community.grant[0]);
+    switched = false;
+    scenario = NORMAL;
+    community_poll(33, false, true, 1);
+    scenario = CHANGE_DURING_GAME_POLL;
+    sequence = 34;
+    OpmsgConfig cfg = g_cfg;
+    assert(poll_events(&cfg, false, NULL) == OPMSG_HTTP_CANCELLED);
+    assert(g_profile_changed && sent == 1 && !cfg.community_key[0]);
+    assert(!g_cache.community.grant[0] && !g_cache.seeded);
+    assert(refresh_profiles(false, &target, NULL) && uid_eq(target, g_pinned_uid));
+    assert(!remove(PROFILE ".home") && !rmdir(COMMUNITY_CONFIG_DIR));
+    assert(!chdir("..") && !rmdir(dir));
+    puts("PASS game fallback through HOME delivery and player changes during request and sender setup");
+}
+
 int main(void) {
     test_playing_user();
     test_selection();
@@ -388,5 +436,6 @@ int main(void) {
     }
     switched = false;
     test_community_delivery();
+    test_game_fallback_delivery();
     puts("PASS delayed polls and mid-batch player changes");
 }

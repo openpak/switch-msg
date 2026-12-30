@@ -153,6 +153,10 @@ Run `make test` to exercise the production polling code with synthetic player
 and transport responses, temporary registration files and a test sender.
 The harness checks silent initialization, repeat suppression, generic alerts,
 inactive and multiple players, manual overrides, sign-out and late revocation.
+It also feeds a simulated command 120 disconnect through the production
+fallback, profile selection and polling code. It verifies a silent baseline,
+one generic notification and suppression if a different player takes over
+during the request or while the notification sender opens.
 Manual token and alternate host configurations skip this registration.
 
 The server adapter and Fluxer consent provider must both be enabled.

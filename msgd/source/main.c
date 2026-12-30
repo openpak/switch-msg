@@ -108,6 +108,7 @@ static u64          g_token_obtained_ms = 0;
 
 /* Poller-thread-only acc:u1 and backoff state. */
 static bool g_acc_inited = false;
+static bool g_open_user_fallback; /* Poller only. Never authorize a named preview from this lookup. */
 static bool g_force_reauth = false;
 static u32  g_auth_fail_count = 0;
 static u64  g_auth_retry_after_ms = 0;
@@ -428,8 +429,17 @@ static void record_auth_failure(u64 now) {
 
 static void registration_state(const char *state);
 
-/* Keep application queries separate from account enumeration and token work.
- * ListOpenUsers can include applets. It is only a diagnostic control. */
+/* Only query the application PID. Never hold a session across a poll. */
+static uint64_t running_application(void) {
+    u64 pid = 0;
+    Result rc = pmdmntInitialize();
+    if (R_FAILED(rc)) return 0;
+    rc = pmdmntGetApplicationProcessId(&pid);
+    pmdmntExit();
+    return R_SUCCEEDED(rc) ? pid : 0;
+}
+
+/* Keep application queries separate from account enumeration and token work. */
 static Result query_open_users(unsigned command, AccountUid *users, bool *connected) {
     Service session = {0};
     Result rc = smGetService(&session, "acc:u1");
@@ -443,30 +453,36 @@ static Result query_open_users(unsigned command, AccountUid *users, bool *connec
 }
 
 static int playing_user(AccountUid *out) {
-    static bool failed;
-    static Result last_rc;
-    static bool last_connected;
+    static Result last_error;
+    static int last_mode = -1;
     AccountUid users[ACC_USER_LIST_SIZE] = {0};
     *out = (AccountUid){0};
+    g_open_user_fallback = false;
     if (!g_acc_inited || !hosversionAtLeast(10, 0, 0)) return -1;
     bool connected;
     Result rc = query_open_users(120, users, &connected);
-    if (R_FAILED(rc)) {
-        if (!failed || last_rc != rc || last_connected != connected) {
-            lg("active player %s failed rc=0x%x", connected ? "query" : "session", rc);
-            if (connected) {
-                bool control;
-                Result check = query_open_users(3, users, &control);
-                lg("open users diagnostic %s rc=0x%x", control ? "query" : "session", check);
-            }
+    if (connected && rc == KERNELRESULT(ConnectionClosed)) {
+        /* ListOpenUsers includes applets. Only accept one open user while
+         * the same application is running on both sides of the lookup.
+         * Never turn an empty list into a last-player or pinned selection. */
+        uint64_t pid = running_application();
+        if (!pid) {
+            if (last_mode != 1) lg("active player: no application confirmed");
+            last_mode = 1;
+            return -1;
         }
-        failed = true;
-        last_rc = rc;
-        last_connected = connected;
+        memset(users, 0, sizeof(users));
+        rc = query_open_users(3, users, &connected);
+        if (pid != running_application()) return -1;
+        g_open_user_fallback = true;
+    }
+    if (R_FAILED(rc)) {
+        if (last_mode != 2 || last_error != rc)
+            lg("active player %s failed rc=0x%x", connected ? "query" : "session", rc);
+        last_error = rc;
+        last_mode = 2;
         return -1;
     }
-    if (failed) lg("active player query recovered");
-    failed = false;
     int count = 0;
     for (size_t i = 0; i < ACC_USER_LIST_SIZE; ++i) {
         if (!accountUidIsValid(&users[i])) continue;
@@ -474,7 +490,12 @@ static int playing_user(AccountUid *out) {
         ++count;
     }
     if (count != 1) *out = (AccountUid){0};
-    return count;
+    int mode = g_open_user_fallback ? (count == 1 ? 3 : 4) : 0;
+    if (mode != last_mode)
+        lg("active player: %s", mode == 0 ? "application query available" :
+           mode == 3 ? "single open player during application" : "no unique open player");
+    last_mode = mode;
+    return g_open_user_fallback && !count ? -1 : count;
 }
 
 static bool still_playing(AccountUid player) {
@@ -1027,6 +1048,7 @@ static bool poll_can_notify(const OpmsgConfig *cfg, AccountUid player, bool devi
     if (device) {
         AccountUid current = {0};
         int opened = playing_user(&current);
+        if (!community && g_open_user_fallback) return false;
         /* Ordinary chat also supports a selected profile outside a game. */
         if (opened == 0 ? community : (opened != 1 || !uid_eq(current, player))) return false;
     }

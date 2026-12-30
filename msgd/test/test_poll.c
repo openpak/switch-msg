@@ -15,7 +15,7 @@ static OpmsgConfig g_cfg;
 static OpmsgEvent g_tmp_events[OPMSG_MAX_EVENTS];
 static bool g_profile_changed, g_using_manual_token, g_wake_poller;
 static int opened, sent;
-static bool switched;
+static bool switched, g_open_user_fallback;
 static int checks_after_response;
 static bool community_test, expect_proof;
 static enum { KEEP, DELETE_HOME, REVOKE, ROTATE, FORGET, PLAYER_CHANGED, SESSION_ENDED } late;
@@ -139,6 +139,15 @@ static void test_community_delivery(void) {
     g_cache.status.authenticated = true;
     opmsg_config_set_default(&g_cfg);
     strcpy(g_cfg.token, "test");
+    g_open_user_fallback = true;
+    assert(!poll_can_notify(&g_cfg, g_active_uid, true, false));
+    assert(poll_can_notify(&g_cfg, g_active_uid, true, true));
+    opened = 2;
+    assert(!poll_can_notify(&g_cfg, g_active_uid, true, true));
+    opened = 1;
+    g_open_user_fallback = false;
+    assert(poll_can_notify(&g_cfg, g_active_uid, true, false));
+    puts("PASS compatibility mode restricts delivery to generic single-player alerts");
     community_poll(1, true, true, 0);
     community_poll(2, false, true, 1);
     community_poll(2, false, true, 1);
@@ -241,15 +250,22 @@ static Result list_result;
 #define lg(...) do { if (0) fprintf(stderr, __VA_ARGS__); } while (0)
 #include "account.inc"
 
-static unsigned controls;
+static unsigned controls, running_checks;
+static uint64_t before_pid, after_pid;
+static int control_users;
+static Result control_result;
+static uint64_t running_application(void) {
+    return running_checks++ % 2 ? after_pid : before_pid;
+}
 static Result probe_result;
 static bool probe_connected;
 static Result query_open_users(unsigned command, AccountUid *users, bool *connected) {
     *connected = probe_connected;
     if (command == 3) {
         controls++;
-        users[0] = g_pinned_uid;
-        return 0;
+        if (control_users > 0) users[0] = g_pinned_uid;
+        if (control_users > 1) users[1] = g_active_uid;
+        return control_result;
     }
     assert(command == 120);
     if (opened > 0) users[1] = g_active_uid;
@@ -268,17 +284,33 @@ static void test_playing_user(void) {
     probe_result = 0xf601;
     assert(read_playing_user(&user) == -1 && controls == 0);
     probe_connected = true;
-    for (int i = 0; i < 3; i++)
-        assert(read_playing_user(&user) == -1 && !accountUidIsValid(&user));
-    assert(g_acc_inited && controls == 1 && exits == 0);
+    control_users = 1;
+    assert(read_playing_user(&user) == -1 && controls == 0);
+    before_pid = 13;
+    after_pid = 14;
+    running_checks = 0;
+    assert(read_playing_user(&user) == -1 && !accountUidIsValid(&user));
+    after_pid = before_pid;
+    assert(read_playing_user(&user) == 1 && uid_eq(user, g_pinned_uid));
+    assert(g_open_user_fallback);
+    control_users = 2;
+    assert(read_playing_user(&user) == 2 && !accountUidIsValid(&user));
+    control_users = 0;
+    assert(read_playing_user(&user) == -1 && !accountUidIsValid(&user));
+    control_result = 123;
+    assert(read_playing_user(&user) == -1 && !accountUidIsValid(&user));
+    assert(g_acc_inited && controls == 5 && exits == 0);
+    probe_result = 123;
+    assert(read_playing_user(&user) == -1 && controls == 5);
     probe_result = 0;
     assert(read_playing_user(&user) == 1 && uid_eq(user, g_active_uid));
+    assert(!g_open_user_fallback);
     opened = 2;
     assert(read_playing_user(&user) == 2 && !accountUidIsValid(&user));
     opened = 0;
     assert(read_playing_user(&user) == 0 && !accountUidIsValid(&user));
     g_acc_inited = false;
-    puts("PASS isolated game lookup, diagnostic users ignored, recovery and ambiguity");
+    puts("PASS isolated game lookup, stable application fallback, recovery and ambiguity");
 }
 static Result accountListAllUsers(AccountUid *users, int cap, s32 *total) {
     if (list_result) return list_result;

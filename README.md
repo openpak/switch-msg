@@ -101,14 +101,18 @@ The poller prefixes this key with `home-` in the same private header, only
 while exactly one matching player is playing. Registration alone does not
 authorize alerts.
 
-The poller uses a separate, short-lived acc:u1 session for each game
-player query (command 120). A failed query suppresses delivery and logs
-whether opening the session or querying the game failed. Once per failure
-transition it checks command 3 on a fresh session for comparison. That
-list can include applets and never selects an alert recipient. Recovery
-is logged without player identifiers. If listing profiles on the main
-session returns ConnectionClosed (`0xf601`), the poller releases that
-session and clears cached profiles until the next scheduled check.
+The poller queries acc:u1 command 120 on a separate short-lived session.
+On firmware 23.6.0 the session closed with `0xf601` while command 3 succeeded.
+Only that query error enables a fallback to ListOpenUsers. The fallback
+uses pm:dmnt solely to read the application process ID, requiring the same
+nonzero ID before and after the query. A failed session, missing game,
+empty list, multiple users or player change suppresses delivery.
+ListOpenUsers can include applets, so test with other apps closed. A
+single open user is weaker evidence than a game-specific user list.
+The fallback suppresses ordinary sender and text previews and allows
+only generic Community alerts after the usual verification and opt-in.
+A failure listing profiles on the main session still clears the cached
+profiles and reconnects on the next scheduled check.
 
 Inspect `sdmc:/atmosphere/openpak-msgd.log` for `alert registration`
 transitions. The service distinguishes unavailable player lookup, multiple

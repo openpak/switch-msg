@@ -55,9 +55,7 @@ static bool still_playing(AccountUid player) {
     return playing_user(&current) == 1 && uid_eq(current,player);
 }
 static bool handle_auth_status(int status) { return status == 200; }
-static unsigned pulses;
-static void pulse_home_light(void) { ++pulses; }
-static bool send_dm_toast_locked(const char *name, const char *preview, uint64_t id) {
+static void send_dm_toast_locked(const char *name, const char *preview, uint64_t id) {
     if (community_test && sequence >= 30) {
         assert(!strcmp(name, "Sam") && !strcmp(preview, "Hello") && id == 42);
     } else if (community_test) {
@@ -66,7 +64,6 @@ static bool send_dm_toast_locked(const char *name, const char *preview, uint64_t
     }
     sent++;
     if (scenario == PIN_AFTER_FIRST) g_profile_changed = true;
-    return true;
 }
 static bool ensure_ovln_sender(void) {
     if (scenario == CHANGE_AT_SENDER || (scenario == CHANGE_AT_SECOND_SENDER && sent)) switched = true;
@@ -397,9 +394,7 @@ static void test_game_fallback_delivery(void) {
     assert(refresh_profiles(false, &target, NULL) && uid_eq(target, g_active_uid));
     assert(g_open_user_fallback && !uid_eq(target, g_pinned_uid));
     g_cache.status.authenticated = true;
-    pulses = 0;
     community_poll(30, true, true, 0);
-    assert(!pulses);
     community_poll(31, false, true, 1);
     assert(!poll_can_notify(&g_cfg, target, true, false));
 
@@ -413,7 +408,7 @@ static void test_game_fallback_delivery(void) {
     sequence = 34;
     OpmsgConfig cfg = g_cfg;
     assert(poll_events(&cfg, false, NULL) == OPMSG_HTTP_CANCELLED);
-    assert(g_profile_changed && sent == 1 && pulses == 1 && !cfg.community_key[0]);
+    assert(g_profile_changed && sent == 1 && !cfg.community_key[0]);
     assert(!g_cache.community.grant[0] && !g_cache.seeded);
     assert(refresh_profiles(false, &target, NULL) && uid_eq(target, g_pinned_uid));
     assert(!remove(PROFILE ".home") && !rmdir(COMMUNITY_CONFIG_DIR));

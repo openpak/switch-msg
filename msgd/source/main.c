@@ -216,7 +216,7 @@ static bool ensure_ovln_sender(void) {
 }
 
 /* Caller holds g_toast_lock and has opened the sender. */
-static bool send_dm_toast_locked(const char *from_username, const char *preview, uint64_t from_nsa_id) {
+static void send_dm_toast_locked(const char *from_username, const char *preview, uint64_t from_nsa_id) {
     OpmsgOvlnPayload payload;
     opmsg_build_ovln_payload(&payload, from_username, preview, from_nsa_id, &g_ovln_seq);
 
@@ -235,38 +235,6 @@ static bool send_dm_toast_locked(const char *from_username, const char *preview,
     if (R_FAILED(rc)) {
         lg("ovlnsndSend failed rc=0x%x", rc);
     }
-    return R_SUCCEEDED(rc);
-}
-
-/* Keep the controller session out of boot and out of idle polls.
- * Do not activate, block or consume the system HOME button. */
-static void pulse_home_light(void) {
-    if (hosversionBefore(9, 0, 0)) return;
-    Result rc = hidsysInitialize();
-    if (R_FAILED(rc)) { lg("HOME light unavailable rc=0x%x", rc); return; }
-    HidsysNotificationLedPattern pattern = {
-        .baseMiniCycleDuration = 4,
-        .totalMiniCycles = 1,
-        .totalFullCycles = 4,
-        .miniCycles = {
-            { .ledIntensity = 15, .transitionSteps = 3, .finalStepDuration = 2 },
-            { .ledIntensity = 0, .transitionSteps = 4, .finalStepDuration = 4 },
-        },
-    };
-    const HidNpadIdType slots[] = { HidNpadIdType_Handheld, HidNpadIdType_No1 };
-    bool lit = false;
-    for (size_t i = 0; i < 2 && !lit; ++i) {
-        HidsysUniquePadId pads[2] = {0};
-        s32 count = 0;
-        rc = hidsysGetUniquePadsFromNpad(slots[i], pads, 2, &count);
-        if (R_FAILED(rc)) continue;
-        for (s32 p = 0; p < count && p < 2; ++p) {
-            rc = hidsysSetNotificationLedPatternWithTimeout(&pattern, pads[p], 3000000000ULL);
-            if (R_SUCCEEDED(rc)) lit = true;
-        }
-    }
-    hidsysExit();
-    if (!lit) lg("HOME light unavailable on controllers rc=0x%x", rc);
 }
 
 static void send_dm_toast(const char *from_username, const char *preview, uint64_t from_nsa_id) {
@@ -1312,15 +1280,13 @@ static OpmsgHttpResult poll_events_once(OpmsgConfig *cfg, bool seed_only, bool *
             if (!deliver) opmsg_community_advance(&g_cache.community, NULL);
             mutexUnlock(&g_lock);
             if (deliver) {
-                bool shown;
                 OpmsgEvent detail = {0};
                 if (cfg->home_registration && opmsg_home_preview(resp.body, resp.body_len, &detail)) {
-                    shown = send_dm_toast_locked(detail.from_username, detail.preview, detail.from_nsa_id);
+                    send_dm_toast_locked(detail.from_username, detail.preview, detail.from_nsa_id);
                     memset(&detail, 0, sizeof(detail));
                 } else {
-                    shown = send_dm_toast_locked("OpenPak Chat", "New message", 0);
+                    send_dm_toast_locked("OpenPak Chat", "New message", 0);
                 }
-                if (shown && cfg->home_registration) pulse_home_light();
             }
             mutexUnlock(&g_toast_lock);
         }

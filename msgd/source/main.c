@@ -417,6 +417,8 @@ static void record_auth_failure(u64 now) {
     g_auth_retry_after_ms = now + backoff;
 }
 
+static void registration_state(const char *state);
+
 /* acc:u1 ListOpenUsersInApplication. Never infer the player from list order. */
 static int playing_user(AccountUid *out) {
     AccountUid users[ACC_USER_LIST_SIZE] = {0};
@@ -538,6 +540,12 @@ static bool refresh_profiles(
                 target_idx = first_linked;
             }
         }
+
+        if (opened < 0) registration_state("active player lookup failed");
+        else if (opened > 1) registration_state("multiple active players");
+        else if (opened == 1 && target_idx < 0) registration_state("active player not linked");
+    } else if (!manual_override) {
+        registration_state("no linked profiles");
     }
 
     if (target_idx >= 0) {
@@ -658,7 +666,7 @@ static bool exchange_device_token(
     g_auth_fail_count = 0;
     g_auth_retry_after_ms = 0;
     g_force_reauth = false;
-    lg("signed in via acc:u1 BAAS host=%s profile=%s", base_cfg->host, nickname ? nickname : "");
+    lg("signed in via acc:u1 BAAS");
     return true;
 }
 
@@ -769,7 +777,7 @@ static bool sync_auth_and_profile(bool immediate_retry) {
         g_auth_fail_count = 0;
         g_auth_retry_after_ms = 0;
         if (uid_changed && accountUidIsValid(&prev_uid)) {
-            lg("switching active profile to %s", target_nick);
+            lg("switching active profile");
         }
     }
 
@@ -958,7 +966,8 @@ static void drain_send_queue(const OpmsgConfig *cfg) {
     }
 }
 
-#define COMMUNITY_PROFILE_PATH "sdmc:/config/openpak-community.session"
+#define COMMUNITY_CONFIG_DIR "sdmc:/config"
+#define COMMUNITY_PROFILE_PATH COMMUNITY_CONFIG_DIR "/openpak-community.session"
 /* Caller holds g_lock. A pin request invalidates an outstanding poll even
  * before the next account refresh changes g_active_uid. */
 static bool poll_current(const OpmsgConfig *cfg, AccountUid player) {
@@ -979,20 +988,38 @@ static bool poll_can_notify(const OpmsgConfig *cfg, AccountUid player, bool devi
     return valid;
 }
 
+/* Only the poller writes this state. Avoid writing to SD on every long poll. */
+static void registration_state(const char *state) {
+    static const char *last;
+    if (last && !strcmp(last, state)) return;
+    last = state;
+    lg("alert registration: %s", state);
+}
+
+static bool registration_failed(const char *state) {
+    registration_state(state);
+    return false;
+}
+
 /* A per-player key identifies this installation only. Consent is granted
  * separately in HOME Chat. Never create or overwrite a native profile. */
 static bool load_home_key(const uint8_t hash[32], char path[128], char key[65]) {
-    if (!opmsg_home_key_path(COMMUNITY_PROFILE_PATH, hash, path, 128)) return false;
+    if (!opmsg_home_key_path(COMMUNITY_PROFILE_PATH, hash, path, 128))
+        return registration_failed("HOME path unavailable");
     struct stat st;
-    if (stat(path, &st) == 0) return S_ISREG(st.st_mode) && opmsg_load_installation(path, key);
-    if (errno != ENOENT) return false;
+    if (stat(path, &st) == 0) {
+        if (S_ISREG(st.st_mode) && opmsg_load_installation(path, key)) return true;
+        return registration_failed("HOME key unreadable");
+    }
+    if (errno != ENOENT || (mkdir(COMMUNITY_CONFIG_DIR, 0700) && errno != EEXIST))
+        return registration_failed("HOME storage unavailable");
     struct { uint64_t entropy[4], tick; uint8_t player[32]; } seed = {0};
     seed.tick = armGetSystemTick();
     memcpy(seed.player, hash, sizeof(seed.player));
     for (int i = 0; i < 4; i++) {
         if (R_FAILED(svcGetInfo(&seed.entropy[i], InfoType_RandomEntropy, INVALID_HANDLE, i))) {
             memset(&seed, 0, sizeof(seed));
-            return false;
+            return registration_failed("HOME entropy unavailable");
         }
     }
     uint8_t bytes[32];
@@ -1000,7 +1027,9 @@ static bool load_home_key(const uint8_t hash[32], char path[128], char key[65]) 
     memset(&seed, 0, sizeof(seed));
     bool ok = opmsg_create_home_key(path, bytes);
     memset(bytes, 0, sizeof(bytes));
-    return ok && opmsg_load_installation(path, key);
+    if (!ok || !opmsg_load_installation(path, key))
+        return registration_failed("HOME storage unavailable");
+    return true;
 }
 
 static bool registration_current(const uint8_t hash[32], const char *path, const OpmsgConfig *cfg) {
@@ -1060,6 +1089,10 @@ static OpmsgHttpResult poll_events_once(OpmsgConfig *cfg, bool seed_only, bool *
             loaded = load_home_key(hash, key_path, cfg->community_key);
             cfg->home_registration = loaded;
         }
+        if (loaded) registration_state(cfg->home_registration ? "HOME key ready" : "standalone key ready");
+    } else {
+        registration_state(!device ? "manual session" :
+            strcmp(cfg->base_url, OPMSG_DEFAULT_BASE_URL) ? "alternate server" : "no matching active player");
     }
     OpmsgHttpResult hr = opmsg_http_request(
         cfg, "GET", path, NULL, 0, NULL, NULL, timeout_ms, seed_only ? NULL : &g_wake_poller, &resp

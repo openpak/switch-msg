@@ -92,14 +92,22 @@ cache, IPC and applet profile remain independent.
 
 With no active standalone registration, the default device poll creates
 a per-player installation key in
-`sdmc:/config/openpak-community.session.<uid-hash>.home`. The config
-directory must exist. The file is created exclusively from kernel entropy,
+`sdmc:/config/openpak-community.session.<uid-hash>.home`. The poller creates
+the config directory if missing. The file is created exclusively from kernel entropy,
 a timestamp counter and a hash of the player. A malformed existing key or
 storage error leaves HOME registration unavailable. Keep FTPd closed and
 protect this unencrypted file. No browser credential or message is stored.
 The poller prefixes this key with `home-` in the same private header, only
 while exactly one matching player is playing. Registration alone does not
 authorize alerts.
+
+Inspect `sdmc:/atmosphere/openpak-msgd.log` for `alert registration`
+transitions. The service distinguishes unavailable player lookup, multiple
+players, missing links, standalone priority, storage errors, unreadable keys
+and entropy failure. Repeated states are suppressed. A HOME key ready entry
+means local preparation succeeded. It does not confirm delivery to the server
+or player consent. Leave any damaged file in place for recovery and never
+share session or installation files. Earlier logs can contain nicknames.
 
 Opening Chat with a game suspended has frozen HOME during testing. Start
 a game with your linked player, wait one minute, save and close the game

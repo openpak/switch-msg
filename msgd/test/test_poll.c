@@ -21,7 +21,7 @@ static bool community_test, expect_proof;
 static enum { KEEP, DELETE_HOME, REVOKE, ROTATE, FORGET, PLAYER_CHANGED, SESSION_ENDED } late;
 static void put_file(const char *path, const char *data);
 static unsigned sequence;
-#define PROFILE "player.00000000000000000000000000000000"
+#define PROFILE COMMUNITY_PROFILE_PATH ".00000000000000000000000000000000"
 #define KEY PROFILE ".alerts"
 #define TEST_KEY "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 static enum {
@@ -32,7 +32,8 @@ static enum {
 #define mutexLock(x) ((void)0)
 #define mutexUnlock(x) ((void)0)
 #define sha256CalculateHash(out,p,n) memset(out,0,32)
-#define COMMUNITY_PROFILE_PATH "player"
+#define COMMUNITY_CONFIG_DIR "config"
+#define COMMUNITY_PROFILE_PATH COMMUNITY_CONFIG_DIR "/player"
 static bool accountUidIsValid(AccountUid *a) { return a->uid[0] != 0; }
 static bool uid_eq(AccountUid a, AccountUid b) { return !memcmp(&a,&b,sizeof(a)); }
 static int playing_user(AccountUid *out) {
@@ -97,6 +98,14 @@ static OpmsgHttpResult respond(OpmsgHttpResponse *resp, const OpmsgConfig *cfg, 
 #define armGetSystemTick() 7
 #define R_FAILED(x) ((x)!=0)
 #define svcGetInfo(p,t,h,i) (*(p)=(i),0)
+static unsigned changes;
+static const char *last_state;
+static void lg(const char *fmt, const char *state) {
+    assert(!strcmp(fmt, "alert registration: %s"));
+    assert(!strstr(state, TEST_KEY));
+    last_state = state;
+    ++changes;
+}
 #include "poll.inc"
 
 static void put_file(const char *path, const char *data) {
@@ -118,6 +127,7 @@ static void community_poll(unsigned seq, bool seed, bool proof, int count) {
 static void test_community_delivery(void) {
     char dir[] = "poll-XXXXXX";
     assert(mkdtemp(dir) && !chdir(dir));
+    assert(!mkdir(COMMUNITY_CONFIG_DIR,0700));
     put_file(PROFILE, "saved");
     put_file(KEY, TEST_KEY);
     community_test = true;
@@ -171,11 +181,23 @@ static void test_community_delivery(void) {
     assert(!remove(KEY) && !remove(PROFILE));
     late = KEEP;
     g_cache.status.authenticated = true;
+    assert(!rmdir(COMMUNITY_CONFIG_DIR));
+    opened = 0;
+    community_poll(18, false, false, 3);
+    assert(access(COMMUNITY_CONFIG_DIR, F_OK) != 0);
+    opened = 1;
+    put_file(COMMUNITY_CONFIG_DIR, "occupied");
+    community_poll(18, false, false, 3);
+    assert(!strcmp(last_state, "HOME storage unavailable"));
+    assert(!remove(COMMUNITY_CONFIG_DIR));
     community_poll(18, false, true, 3);
+    assert(!strcmp(last_state, "HOME key ready"));
+    unsigned before = changes;
     char key[65];
     assert(opmsg_load_installation(PROFILE ".home", key));
     assert(!opmsg_create_home_key(PROFILE ".home", (const uint8_t *)TEST_KEY));
     community_poll(19, false, true, 4);
+    assert(changes == before);
     opened = 0;
     community_poll(20, false, false, 4);
     opened = 1;
@@ -183,12 +205,74 @@ static void test_community_delivery(void) {
     late = DELETE_HOME;
     community_poll(22, false, true, 4);
     assert(!g_cache.community.grant[0]);
+    late = KEEP;
+    put_file(PROFILE ".home", "broken");
+    community_poll(23, false, false, 4);
+    assert(!strcmp(last_state, "HOME key unreadable"));
+    struct stat st;
+    assert(!stat(PROFILE ".home", &st) && st.st_size == 6);
+    assert(!remove(PROFILE ".home") && !rmdir(COMMUNITY_CONFIG_DIR));
+    puts("PASS missing directory, unavailable storage, state deduplication and damaged key preservation");
     assert(!chdir("..") && !rmdir(dir));
     puts("PASS HOME installation, exclusive key creation, silent seed, delivery and late removal");
     puts("PASS Community opt-in, generic toast, deduplication, idle, manual and late revocation");
 }
 
+/* Compile the production profile selection with two synthetic console users. */
+typedef int Result, s32, AccountProfile;
+typedef struct { char nickname[32]; } AccountProfileBase;
+#define ACC_USER_LIST_SIZE OPMSG_MAX_PROFILES
+#define R_SUCCEEDED(x) ((x)==0)
+#define bounded_strlen strnlen
+#define accountGetProfile(prof,uid) (*(prof)=0)
+#define accountProfileGet(prof,data,base) (*(prof))
+#define accountProfileClose(prof) ((void)(prof))
+#define accountGetLastOpenedUser(out) (*(out)=g_pinned_uid,0)
+static OpmsgProfile g_tmp_profiles[OPMSG_MAX_PROFILES], g_profiles[OPMSG_MAX_PROFILES];
+static AccountUid g_pinned_uid = {{2,0}};
+static bool g_pinned = true;
+static unsigned g_profile_count, linked_mask;
+static Result accountListAllUsers(AccountUid *users, int cap, s32 *total) {
+    assert(cap >= 2);
+    *total = 2;
+    users[0] = g_active_uid;
+    users[1] = g_pinned_uid;
+    return 0;
+}
+static bool acc_check_profile_linked(AccountUid user, uint64_t *id) {
+    *id = user.uid[0];
+    return (linked_mask & *id) != 0;
+}
+#define lg(fmt,rc) assert(0)
+#include "profiles.inc"
+#undef lg
+
+static void test_selection(void) {
+    AccountUid target;
+    linked_mask = 3;
+    opened = 1;
+    assert(refresh_profiles(false,&target,NULL) && uid_eq(target,g_active_uid));
+    assert(g_profile_count == 2 && g_profiles[0].active && !g_profiles[1].active);
+    opened = 0;
+    assert(refresh_profiles(false,&target,NULL) && uid_eq(target,g_pinned_uid));
+    opened = -1;
+    assert(!refresh_profiles(false,&target,NULL) && !accountUidIsValid(&target));
+    assert(!strcmp(last_state,"active player lookup failed"));
+    opened = 2;
+    assert(!refresh_profiles(false,&target,NULL) && !accountUidIsValid(&target));
+    assert(!strcmp(last_state,"multiple active players"));
+    opened = 1;
+    linked_mask = 2;
+    assert(!refresh_profiles(false,&target,NULL) && !accountUidIsValid(&target));
+    assert(!strcmp(last_state,"active player not linked"));
+    linked_mask = 0;
+    assert(!refresh_profiles(false,&target,NULL));
+    assert(!strcmp(last_state,"no linked profiles"));
+    puts("PASS active player overrides pin, idle fallback, failed lookup, multiple and unlinked players");
+}
+
 int main(void) {
+    test_selection();
     for (scenario = NORMAL; scenario <= CHANGE_AT_SECOND_SENDER; ++scenario) {
         memset(&g_cache,0,sizeof(g_cache));
         g_cache.status.authenticated = true;

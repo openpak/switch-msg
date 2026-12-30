@@ -238,8 +238,48 @@ static Result list_result;
 #define KERNELRESULT(name) 0xf601
 #define accountInitialize(kind) (++starts, 0)
 #define accountExit() (++exits)
-#define lg(...) ((void)0)
+#define lg(...) do { if (0) fprintf(stderr, __VA_ARGS__); } while (0)
 #include "account.inc"
+
+static unsigned controls;
+static Result probe_result;
+static bool probe_connected;
+static Result query_open_users(unsigned command, AccountUid *users, bool *connected) {
+    *connected = probe_connected;
+    if (command == 3) {
+        controls++;
+        users[0] = g_pinned_uid;
+        return 0;
+    }
+    assert(command == 120);
+    if (opened > 0) users[1] = g_active_uid;
+    if (opened > 1) users[2] = g_pinned_uid;
+    return probe_result;
+}
+#define hosversionAtLeast(a,b,c) true
+#define playing_user read_playing_user
+#include "playing.inc"
+#undef playing_user
+
+static void test_playing_user(void) {
+    AccountUid user = g_pinned_uid;
+    g_acc_inited = true;
+    opened = 1;
+    probe_result = 0xf601;
+    assert(read_playing_user(&user) == -1 && controls == 0);
+    probe_connected = true;
+    for (int i = 0; i < 3; i++)
+        assert(read_playing_user(&user) == -1 && !accountUidIsValid(&user));
+    assert(g_acc_inited && controls == 1 && exits == 0);
+    probe_result = 0;
+    assert(read_playing_user(&user) == 1 && uid_eq(user, g_active_uid));
+    opened = 2;
+    assert(read_playing_user(&user) == 2 && !accountUidIsValid(&user));
+    opened = 0;
+    assert(read_playing_user(&user) == 0 && !accountUidIsValid(&user));
+    g_acc_inited = false;
+    puts("PASS isolated game lookup, diagnostic users ignored, recovery and ambiguity");
+}
 static Result accountListAllUsers(AccountUid *users, int cap, s32 *total) {
     if (list_result) return list_result;
     assert(cap >= 2);
@@ -294,6 +334,7 @@ static void test_selection(void) {
 }
 
 int main(void) {
+    test_playing_user();
     test_selection();
     for (scenario = NORMAL; scenario <= CHANGE_AT_SECOND_SENDER; ++scenario) {
         memset(&g_cache,0,sizeof(g_cache));

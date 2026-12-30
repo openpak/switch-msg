@@ -428,23 +428,52 @@ static void record_auth_failure(u64 now) {
 
 static void registration_state(const char *state);
 
-/* acc:u1 ListOpenUsersInApplication. Never infer the player from list order. */
-static int playing_user(AccountUid *out) {
-    AccountUid users[ACC_USER_LIST_SIZE] = {0};
-    if (!g_acc_inited || !hosversionAtLeast(10, 0, 0)) return -1;
-    Result rc = serviceDispatch(accountGetServiceSession(), 120,
+/* Keep application queries separate from account enumeration and token work.
+ * ListOpenUsers can include applets. It is only a diagnostic control. */
+static Result query_open_users(unsigned command, AccountUid *users, bool *connected) {
+    Service session = {0};
+    Result rc = smGetService(&session, "acc:u1");
+    *connected = R_SUCCEEDED(rc);
+    if (!*connected) return rc;
+    rc = serviceDispatch(&session, command,
         .buffer_attrs = { SfBufferAttr_HipcPointer | SfBufferAttr_Out },
-        .buffers = { { users, sizeof(users) } });
+        .buffers = { { users, sizeof(*users) * ACC_USER_LIST_SIZE } });
+    serviceClose(&session);
+    return rc;
+}
+
+static int playing_user(AccountUid *out) {
+    static bool failed;
+    static Result last_rc;
+    static bool last_connected;
+    AccountUid users[ACC_USER_LIST_SIZE] = {0};
+    *out = (AccountUid){0};
+    if (!g_acc_inited || !hosversionAtLeast(10, 0, 0)) return -1;
+    bool connected;
+    Result rc = query_open_users(120, users, &connected);
     if (R_FAILED(rc)) {
-        release_closed_account(rc);
+        if (!failed || last_rc != rc || last_connected != connected) {
+            lg("active player %s failed rc=0x%x", connected ? "query" : "session", rc);
+            if (connected) {
+                bool control;
+                Result check = query_open_users(3, users, &control);
+                lg("open users diagnostic %s rc=0x%x", control ? "query" : "session", check);
+            }
+        }
+        failed = true;
+        last_rc = rc;
+        last_connected = connected;
         return -1;
     }
+    if (failed) lg("active player query recovered");
+    failed = false;
     int count = 0;
     for (size_t i = 0; i < ACC_USER_LIST_SIZE; ++i) {
         if (!accountUidIsValid(&users[i])) continue;
         *out = users[i];
         ++count;
     }
+    if (count != 1) *out = (AccountUid){0};
     return count;
 }
 

@@ -18,7 +18,7 @@ static int opened, sent;
 static bool switched;
 static int checks_after_response;
 static bool community_test, expect_proof;
-static enum { KEEP, REVOKE, ROTATE, FORGET, PLAYER_CHANGED, SESSION_ENDED } late;
+static enum { KEEP, DELETE_HOME, REVOKE, ROTATE, FORGET, PLAYER_CHANGED, SESSION_ENDED } late;
 static void put_file(const char *path, const char *data);
 static unsigned sequence;
 #define PROFILE "player.00000000000000000000000000000000"
@@ -37,6 +37,7 @@ static bool accountUidIsValid(AccountUid *a) { return a->uid[0] != 0; }
 static bool uid_eq(AccountUid a, AccountUid b) { return !memcmp(&a,&b,sizeof(a)); }
 static int playing_user(AccountUid *out) {
     if (++checks_after_response == 2) {
+        if (late == DELETE_HOME) assert(remove(PROFILE ".home") == 0);
         if (late == REVOKE) assert(remove(KEY) == 0);
         if (late == ROTATE) put_file(KEY, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
         if (late == FORGET) assert(remove(PROFILE) == 0);
@@ -69,6 +70,7 @@ static OpmsgHttpResult respond(OpmsgHttpResponse *resp, const OpmsgConfig *cfg, 
     if (community_test) {
         static char json[192];
         assert(opmsg_attach_installation(cfg, "GET", path) == expect_proof);
+        assert(cfg->home_registration == (expect_proof && sequence >= 18));
         checks_after_response = 0;
         snprintf(json, sizeof(json),
                  "{\"events\":[],\"community_dm\":\"0123456789abcdef0123456789abcdef:%016x:1\"}", sequence);
@@ -90,6 +92,11 @@ static OpmsgHttpResult respond(OpmsgHttpResponse *resp, const OpmsgConfig *cfg, 
     return OPMSG_HTTP_OK;
 }
 #define opmsg_http_request(cfg,m,path,b,n,i,t,ms,c,r) ((void)(ms),(void)(c),respond(r,cfg,path))
+#include <sys/stat.h>
+#include <errno.h>
+#define armGetSystemTick() 7
+#define R_FAILED(x) ((x)!=0)
+#define svcGetInfo(p,t,h,i) (*(p)=(i),0)
 #include "poll.inc"
 
 static void put_file(const char *path, const char *data) {
@@ -161,7 +168,23 @@ static void test_community_delivery(void) {
     late = SESSION_ENDED;
     community_poll(17, false, true, 3);
     assert(!g_cache.community.grant[0]);
-    assert(!remove(KEY) && !remove(PROFILE) && !chdir("..") && !rmdir(dir));
+    assert(!remove(KEY) && !remove(PROFILE));
+    late = KEEP;
+    g_cache.status.authenticated = true;
+    community_poll(18, false, true, 3);
+    char key[65];
+    assert(opmsg_load_installation(PROFILE ".home", key));
+    assert(!opmsg_create_home_key(PROFILE ".home", (const uint8_t *)TEST_KEY));
+    community_poll(19, false, true, 4);
+    opened = 0;
+    community_poll(20, false, false, 4);
+    opened = 1;
+    community_poll(21, false, true, 4);
+    late = DELETE_HOME;
+    community_poll(22, false, true, 4);
+    assert(!g_cache.community.grant[0]);
+    assert(!chdir("..") && !rmdir(dir));
+    puts("PASS HOME installation, exclusive key creation, silent seed, delivery and late removal");
     puts("PASS Community opt-in, generic toast, deduplication, idle, manual and late revocation");
 }
 

@@ -88,6 +88,30 @@ Missing or invalid snapshots, auth loss and failed polls clear the in-memory
 cursor. Manual token overrides cannot enable alerts. The existing message
 cache, IPC and applet profile remain independent.
 
+### HOME Chat preview
+
+With no active standalone registration, the default device poll creates
+a per-player installation key in
+`sdmc:/config/openpak-community.session.<uid-hash>.home`. The config
+directory must exist. The file is created exclusively from kernel entropy,
+a timestamp counter and a hash of the player. A malformed existing key or
+storage error leaves HOME registration unavailable. Keep FTPd closed and
+protect this unencrypted file. No browser credential or message is stored.
+The poller prefixes this key with `home-` in the same private header, only
+while exactly one matching player is playing. Registration alone does not
+authorize alerts.
+
+After starting a game with your linked player, wait one minute. Open HOME
+Chat as that player and choose Alerts, then Turn on alerts. Only a single
+installation seen for this link within the last 90 seconds is eligible.
+The first authorized poll seeds silently. Use Turn off alerts to revoke
+the grant. Closing the browser leaves the preference active. Changing the
+account link requires fresh consent. A standalone registration takes priority,
+so turn it off before testing HOME alerts. During testing, keep the old
+exefs.nsp backed up and restore it from an SD reader if startup fails.
+
+### Standalone applet
+
 After applet opt-in, the poller reads exactly 64 lowercase hex characters
 from `sdmc:/config/openpak-community.session.<uid-hash>.alerts` for the
 selected player. The service checks the active player again after polling

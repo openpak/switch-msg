@@ -21,6 +21,7 @@
  *   Raw tokens are never logged.
  */
 #include <stdarg.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -978,8 +979,37 @@ static bool poll_can_notify(const OpmsgConfig *cfg, AccountUid player, bool devi
     return valid;
 }
 
-static bool registration_current(const uint8_t hash[32], const char *path, const char key[65]) {
+/* A per-player key identifies this installation only. Consent is granted
+ * separately in HOME Chat. Never create or overwrite a native profile. */
+static bool load_home_key(const uint8_t hash[32], char path[128], char key[65]) {
+    if (!opmsg_home_key_path(COMMUNITY_PROFILE_PATH, hash, path, 128)) return false;
+    struct stat st;
+    if (stat(path, &st) == 0) return S_ISREG(st.st_mode) && opmsg_load_installation(path, key);
+    if (errno != ENOENT) return false;
+    struct { uint64_t entropy[4], tick; uint8_t player[32]; } seed = {0};
+    seed.tick = armGetSystemTick();
+    memcpy(seed.player, hash, sizeof(seed.player));
+    for (int i = 0; i < 4; i++) {
+        if (R_FAILED(svcGetInfo(&seed.entropy[i], InfoType_RandomEntropy, INVALID_HANDLE, i))) {
+            memset(&seed, 0, sizeof(seed));
+            return false;
+        }
+    }
+    uint8_t bytes[32];
+    sha256CalculateHash(bytes, &seed, sizeof(seed));
+    memset(&seed, 0, sizeof(seed));
+    bool ok = opmsg_create_home_key(path, bytes);
+    memset(bytes, 0, sizeof(bytes));
+    return ok && opmsg_load_installation(path, key);
+}
+
+static bool registration_current(const uint8_t hash[32], const char *path, const OpmsgConfig *cfg) {
+    const char *key = cfg->community_key;
     char current[128];
+    if (cfg->home_registration) {
+        return opmsg_home_key_path(COMMUNITY_PROFILE_PATH, hash, current, sizeof(current)) &&
+               !strcmp(path, current) && opmsg_installation_current(path, key);
+    }
     return opmsg_alert_path(COMMUNITY_PROFILE_PATH, hash, current, sizeof(current)) &&
            !strcmp(path, current) && opmsg_installation_current(path, key);
 }
@@ -1020,18 +1050,23 @@ static OpmsgHttpResult poll_events_once(OpmsgConfig *cfg, bool seed_only, bool *
     char key_path[128];
     uint8_t hash[32];
     memset(cfg->community_key, 0, sizeof(cfg->community_key));
+    cfg->home_registration = false;
     bool loaded = false;
     if (device && still_playing(player) && !strcmp(cfg->base_url, OPMSG_DEFAULT_BASE_URL)) {
         sha256CalculateHash(hash, &player, sizeof(player));
         loaded = opmsg_alert_path(COMMUNITY_PROFILE_PATH, hash, key_path, sizeof(key_path)) &&
                  opmsg_load_installation(key_path, cfg->community_key);
+        if (!loaded) {
+            loaded = load_home_key(hash, key_path, cfg->community_key);
+            cfg->home_registration = loaded;
+        }
     }
     OpmsgHttpResult hr = opmsg_http_request(
         cfg, "GET", path, NULL, 0, NULL, NULL, timeout_ms, seed_only ? NULL : &g_wake_poller, &resp
     );
     /* Discard an in-flight alert when the applet disabled or rotated its key. */
     bool registered = hr == OPMSG_HTTP_OK && loaded &&
-        registration_current(hash, key_path, cfg->community_key);
+        registration_current(hash, key_path, cfg);
     if (hr != OPMSG_HTTP_OK) {
         return hr;
     }
@@ -1136,7 +1171,7 @@ static OpmsgHttpResult poll_events_once(OpmsgConfig *cfg, bool seed_only, bool *
              * Check consent after both, before handing anything to the system. */
             mutexLock(&g_toast_lock);
             bool deliver = ensure_ovln_sender() && poll_can_notify(cfg, player, device, true) &&
-                           registration_current(hash, key_path, cfg->community_key);
+                           registration_current(hash, key_path, cfg);
             mutexLock(&g_lock);
             deliver = deliver && poll_current(cfg, player);
             if (!deliver) opmsg_community_advance(&g_cache.community, NULL);
@@ -1169,6 +1204,7 @@ static OpmsgHttpResult poll_events_once(OpmsgConfig *cfg, bool seed_only, bool *
 static OpmsgHttpResult poll_events(OpmsgConfig *cfg, bool seed_only, bool *out_any_new) {
     OpmsgHttpResult result = poll_events_once(cfg, seed_only, out_any_new);
     memset(cfg->community_key, 0, sizeof(cfg->community_key));
+    cfg->home_registration = false;
     return result;
 }
 

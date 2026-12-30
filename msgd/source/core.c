@@ -2,6 +2,8 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -618,17 +620,42 @@ static bool valid_installation(const char key[65]) {
     return key[64] == 0 && strspn(key, "0123456789abcdef") == 64;
 }
 
+static void encode_hex(char *out, const uint8_t *bytes, size_t len) {
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < len; ++i) {
+        out[i*2] = hex[bytes[i] >> 4];
+        out[i*2+1] = hex[bytes[i] & 15];
+    }
+}
+
+static bool player_path(const char *base, const uint8_t hash[16], const char *ext, char *out, size_t cap) {
+    char suffix[33] = {0};
+    encode_hex(suffix, hash, 16);
+    int n = snprintf(out, cap, "%s.%s%s", base, suffix, ext);
+    return n >= 0 && (size_t)n < cap;
+}
+
+bool opmsg_home_key_path(const char *base, const uint8_t hash[16], char *out, size_t cap) {
+    return player_path(base, hash, ".home", out, cap);
+}
+
+bool opmsg_create_home_key(const char *path, const uint8_t bytes[32]) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) return false;
+    char data[64];
+    encode_hex(data, bytes, 32);
+    bool ok = write(fd, data, sizeof(data)) == (ssize_t)sizeof(data);
+    memset(data, 0, sizeof(data));
+    if (close(fd) != 0) ok = false;
+    if (!ok) remove(path);
+    return ok;
+}
+
 /* Match Community Player::savePath. A player save always takes precedence,
  * even when its alerts are off. Only an absent save permits legacy lookup. */
 bool opmsg_alert_path(const char *base, const uint8_t hash[16], char *out, size_t cap) {
-    static const char hex[] = "0123456789abcdef";
-    char suffix[33] = {0};
-    for (size_t i = 0; i < 16; ++i) {
-        suffix[i * 2] = hex[hash[i] >> 4];
-        suffix[i * 2 + 1] = hex[hash[i] & 15];
-    }
-    int n = snprintf(out, cap, "%s.%s", base, suffix);
-    if (n < 0 || (size_t)n >= cap) return false;
+    if (!player_path(base, hash, "", out, cap)) return false;
+    size_t n = strlen(out);
     struct stat st;
     if (stat(out, &st) != 0) {
         if (errno != ENOENT || stat(base, &st) != 0) return false;

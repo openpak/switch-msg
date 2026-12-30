@@ -23,9 +23,12 @@ typedef struct OpmsgConfig {
     char     base_path[OPMSG_URL_MAX];
     uint16_t port;
     char     token[OPMSG_TOKEN_MAX];
+    bool     home_registration;
     char     community_key[65]; /* Populated only on the poller copy. */
 } OpmsgConfig;
 
+bool opmsg_home_key_path(const char *base, const uint8_t hash[16], char *out, size_t cap);
+bool opmsg_create_home_key(const char *path, const uint8_t bytes[32]);
 bool opmsg_alert_path(const char *base, const uint8_t hash[16], char *out, size_t cap);
 bool opmsg_load_installation(const char *file, char key[65]);
 bool opmsg_installation_current(const char *file, const char key[65]);

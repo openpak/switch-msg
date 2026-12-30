@@ -232,7 +232,16 @@ static OpmsgProfile g_tmp_profiles[OPMSG_MAX_PROFILES], g_profiles[OPMSG_MAX_PRO
 static AccountUid g_pinned_uid = {{2,0}};
 static bool g_pinned = true;
 static unsigned g_profile_count, linked_mask;
+static bool g_acc_inited;
+static unsigned starts, exits;
+static Result list_result;
+#define KERNELRESULT(name) 0xf601
+#define accountInitialize(kind) (++starts, 0)
+#define accountExit() (++exits)
+#define lg(...) ((void)0)
+#include "account.inc"
 static Result accountListAllUsers(AccountUid *users, int cap, s32 *total) {
+    if (list_result) return list_result;
     assert(cap >= 2);
     *total = 2;
     users[0] = g_active_uid;
@@ -243,16 +252,29 @@ static bool acc_check_profile_linked(AccountUid user, uint64_t *id) {
     *id = user.uid[0];
     return (linked_mask & *id) != 0;
 }
-#define lg(fmt,rc) assert(0)
+
 #include "profiles.inc"
 #undef lg
 
 static void test_selection(void) {
     AccountUid target;
+    assert(ensure_acc_init() && starts == 1);
     linked_mask = 3;
     opened = 1;
     assert(refresh_profiles(false,&target,NULL) && uid_eq(target,g_active_uid));
     assert(g_profile_count == 2 && g_profiles[0].active && !g_profiles[1].active);
+    list_result = 0xf601;
+    assert(!refresh_profiles(false,&target,NULL));
+    assert(!accountUidIsValid(&target) && !g_acc_inited && exits == 1);
+    assert(!g_profile_count && !g_cache.status.profile_count && !g_cache.status.active_nickname[0]);
+    assert(ensure_acc_init() && starts == 2);
+    list_result = 0;
+    assert(refresh_profiles(false,&target,NULL) && uid_eq(target,g_active_uid));
+    assert(ensure_acc_init() && starts == 2 && exits == 1);
+    list_result = 1;
+    assert(!refresh_profiles(false,&target,NULL) && g_acc_inited && exits == 1);
+    list_result = 0;
+    puts("PASS closed account session discarded, next poll reconnects and healthy session reused");
     opened = 0;
     assert(refresh_profiles(false,&target,NULL) && uid_eq(target,g_pinned_uid));
     opened = -1;

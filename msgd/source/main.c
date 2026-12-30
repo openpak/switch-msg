@@ -256,6 +256,15 @@ static bool ensure_acc_init(void) {
     return false;
 }
 
+/* A closed acc:u1 handle stays closed until libnx releases its service guard.
+ * Retry only on the next scheduled profile check, never in the failed poll. */
+static void release_closed_account(Result rc) {
+    if (rc != KERNELRESULT(ConnectionClosed) || !g_acc_inited) return;
+    accountExit();
+    g_acc_inited = false;
+    lg("account connection closed; reconnect on next profile check");
+}
+
 static Result acc_open_baas_manager(AccountUid uid, Service *out_mgr) {
     memset(out_mgr, 0, sizeof(*out_mgr));
     return serviceDispatchIn(accountGetServiceSession(), 102, uid,
@@ -426,7 +435,10 @@ static int playing_user(AccountUid *out) {
     Result rc = serviceDispatch(accountGetServiceSession(), 120,
         .buffer_attrs = { SfBufferAttr_HipcPointer | SfBufferAttr_Out },
         .buffers = { { users, sizeof(users) } });
-    if (R_FAILED(rc)) return -1;
+    if (R_FAILED(rc)) {
+        release_closed_account(rc);
+        return -1;
+    }
     int count = 0;
     for (size_t i = 0; i < ACC_USER_LIST_SIZE; ++i) {
         if (!accountUidIsValid(&users[i])) continue;
@@ -460,6 +472,13 @@ static bool refresh_profiles(
     Result rc = accountListAllUsers(uids, ACC_USER_LIST_SIZE, &total);
     if (R_FAILED(rc)) {
         lg("accountListAllUsers failed rc=0x%x", rc);
+        release_closed_account(rc);
+        mutexLock(&g_lock);
+        memset(g_profiles, 0, sizeof(g_profiles));
+        g_profile_count = 0;
+        g_cache.status.profile_count = 0;
+        if (!manual_override) g_cache.status.active_nickname[0] = 0;
+        mutexUnlock(&g_lock);
         return false;
     }
     if (total < 0) total = 0;

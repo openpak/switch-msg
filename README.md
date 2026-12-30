@@ -101,6 +101,11 @@ The poller prefixes this key with `home-` in the same private header, only
 while exactly one matching player is playing. Registration alone does not
 authorize alerts.
 
+If listing players or querying the active game returns kernel ConnectionClosed
+(`0xf601`), the poller releases its cached acc:u1 session. The next profile
+check reopens it. Failed enumeration clears cached profile names and skips
+automatic login for that pass. No immediate retry or fallback player is used.
+
 Inspect `sdmc:/atmosphere/openpak-msgd.log` for `alert registration`
 transitions. The service distinguishes unavailable player lookup, multiple
 players, missing links, standalone priority, storage errors, unreadable keys

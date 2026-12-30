@@ -128,6 +128,13 @@ means local preparation succeeded. It does not confirm delivery to the server
 or a successful first poll. Leave any damaged file in place for recovery and never
 share session or installation files. Earlier logs can contain nicknames.
 
+The HOME light preview requires hid:sys access in main.json. Only after
+a HOME DM notification is accepted, open a short-lived controller session
+and request four pulses with a three-second timeout on handheld or player
+one controllers. Unsupported firmware and controllers leave the notification
+intact. No HOME input is captured. Pressing HOME returns to the menu.
+The LED pattern and avatar lookup still require hardware verification.
+
 Start an online game as one linked player. The first successful poll seeds
 silently. A new unread friend DM should alert automatically, without
 opening Chat. Save and close the game before opening HOME Chat to read it.

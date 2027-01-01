@@ -485,9 +485,11 @@ static int playing_user(AccountUid *out) {
     }
     if (g_cmd120_unsupported) {
         /* ListOpenUsers includes applets. While an application is running,
-         * require the same nonzero PID on both sides of the lookup and a
-         * single open player. On HOME (no application), return 0 so the
-         * poller can follow the last-opened or sole linked profile. */
+         * require the same nonzero PID on both sides of the lookup. If the
+         * app opened one player, return 1 (strictly that player); if it opened
+         * multiple players, return count > 1 (suppress); if it opened none
+         * (e.g. homebrew or title screens) or on HOME, return 0 so the poller
+         * follows accountGetLastOpenedUser() (or a sole/pinned linked profile). */
         uint64_t pid = running_application();
         if (!pid) {
             if (last_mode != 1) lg("active player: HOME menu");
@@ -513,12 +515,13 @@ static int playing_user(AccountUid *out) {
         ++count;
     }
     if (count != 1) *out = (AccountUid){0};
-    int mode = g_open_user_fallback ? (count == 1 ? 3 : 4) : 0;
+    int mode = g_open_user_fallback ? (count == 1 ? 3 : (count == 0 ? 4 : 5)) : 0;
     if (mode != last_mode)
         lg("active player: %s", mode == 0 ? "application query available" :
-           mode == 3 ? "single open player during application" : "no unique open player");
+           mode == 3 ? "single open player during application" :
+           mode == 4 ? "application without open user" : "multiple open players");
     last_mode = mode;
-    return g_open_user_fallback && !count ? -1 : count;
+    return count;
 }
 
 static bool idle_player_matches(AccountUid player) {
@@ -551,8 +554,6 @@ static bool idle_player_matches(AccountUid player) {
                 break;
             }
         }
-    } else if (linked_count == 1) {
-        expected = first_linked;
     } else {
         AccountUid last = {0};
         if (R_SUCCEEDED(accountGetLastOpenedUser(&last)) && accountUidIsValid(&last)) {
@@ -562,8 +563,9 @@ static bool idle_player_matches(AccountUid player) {
                     break;
                 }
             }
+        } else {
+            expected = first_linked;
         }
-        if (!accountUidIsValid(&expected)) expected = first_linked;
     }
     return accountUidIsValid(&expected) && uid_eq(expected, player);
 }
@@ -665,8 +667,6 @@ static bool refresh_profiles(
                     break;
                 }
             }
-        } else if (linked_count == 1) {
-            target_idx = first_linked;
         } else {
             AccountUid last = { { 0, 0 } };
             if (R_SUCCEEDED(accountGetLastOpenedUser(&last)) && accountUidIsValid(&last)) {
@@ -676,15 +676,14 @@ static bool refresh_profiles(
                         break;
                     }
                 }
-            }
-            if (target_idx < 0) {
+            } else {
                 target_idx = first_linked;
             }
         }
 
         if (opened < 0) registration_state("active player lookup failed");
         else if (opened > 1) registration_state("multiple active players");
-        else if (opened == 1 && target_idx < 0) registration_state("active player not linked");
+        else if (target_idx < 0) registration_state("active player not linked");
     } else if (!manual_override) {
         registration_state("no linked profiles");
     }

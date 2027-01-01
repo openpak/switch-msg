@@ -107,12 +107,16 @@ Only that query error enables a fallback to ListOpenUsers, and once observed
 on a connected session the poller latches the fallback so it does not keep
 re-opening and force-closing `acc:u1` sessions on every poll. While an
 application is running (`pm:dmnt` nonzero PID), the fallback requires the same
-nonzero PID before and after the query and accepts only a single open player
-(overriding any idle or pinned profile). While on the HOME menu (no running
-application), it returns `0` so notifications follow the sole linked profile or
-`accountGetLastOpenedUser()` (or an explicit IPC pin), and immediately cancels
-in-flight polls if the active or last-opened player changes. A failed session,
-empty game user list, multiple open users or player change suppresses delivery.
+nonzero PID before and after the query: a single open player overrides any idle
+or pinned profile, multiple open players suppress delivery, and an empty open
+user list (for example homebrew or a title screen that has not opened an `acc`
+session) falls back to `accountGetLastOpenedUser()` just like the HOME menu.
+When `accountGetLastOpenedUser()` returns a valid unlinked local profile, the
+poller does not fall back to another linked profile; it only falls back to the
+first linked profile when no last-opened user is recorded yet. An in-flight
+poll is cancelled immediately if the active or last-opened player changes. A
+failed session, multiple open users, unlinked active player or player change
+suppresses delivery.
 ListOpenUsers can include applets, so test with other apps closed. A
 single open user is weaker evidence than a game-specific user list.
 The fallback suppresses ordinary sender and text previews and allows

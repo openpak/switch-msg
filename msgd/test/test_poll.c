@@ -348,7 +348,8 @@ static void test_playing_user(void) {
     control_users = 2;
     assert(read_playing_user(&user) == 2 && !accountUidIsValid(&user) && probes == 2);
     control_users = 0;
-    assert(read_playing_user(&user) == -1 && !accountUidIsValid(&user) && probes == 2);
+    /* Running apps without an open acc session (e.g. homebrew) return 0 to follow last-opened user. */
+    assert(read_playing_user(&user) == 0 && !accountUidIsValid(&user) && probes == 2);
     control_result = 123;
     assert(read_playing_user(&user) == -1 && !accountUidIsValid(&user) && probes == 2);
     assert(g_acc_inited && controls == 5 && probes == 2 && exits == 0);
@@ -402,6 +403,13 @@ static void test_selection(void) {
     puts("PASS closed account session discarded, next poll reconnects and healthy session reused");
     opened = 0;
     assert(refresh_profiles(false,&target,NULL) && uid_eq(target,g_pinned_uid));
+    /* Unlinked last-opened user does not fall back to another linked profile. */
+    g_pinned = false;
+    linked_mask = 1;
+    assert(!refresh_profiles(false,&target,NULL) && !accountUidIsValid(&target));
+    assert(!strcmp(last_state,"active player not linked"));
+    g_pinned = true;
+    linked_mask = 3;
     opened = -1;
     assert(!refresh_profiles(false,&target,NULL) && !accountUidIsValid(&target));
     assert(!strcmp(last_state,"active player lookup failed"));

@@ -103,7 +103,9 @@ authorize alerts.
 
 The poller queries acc:u1 command 120 on a separate short-lived session.
 On firmware 23.6.0 the session closed with `0xf601` while command 3 succeeded.
-Only that query error enables a fallback to ListOpenUsers. The fallback
+Only that query error enables a fallback to ListOpenUsers, and once observed
+on a connected session the poller latches the fallback so it does not keep
+re-opening and force-closing `acc:u1` sessions on every poll. The fallback
 uses pm:dmnt solely to read the application process ID, requiring the same
 nonzero ID before and after the query. A failed session, missing game,
 empty list, multiple users or player change suppresses delivery.

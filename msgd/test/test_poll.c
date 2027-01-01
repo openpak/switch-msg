@@ -249,6 +249,7 @@ static AccountUid g_pinned_uid = {{2,0}};
 static bool g_pinned = true;
 static unsigned g_profile_count, linked_mask;
 static bool g_acc_inited;
+static bool g_cmd120_unsupported;
 static unsigned starts, exits;
 static Result list_result;
 #define KERNELRESULT(name) 0xf601
@@ -257,7 +258,7 @@ static Result list_result;
 #define lg(...) do { if (0) fprintf(stderr, __VA_ARGS__); } while (0)
 #include "account.inc"
 
-static unsigned controls, running_checks;
+static unsigned controls, probes, running_checks;
 static uint64_t before_pid, after_pid;
 static int control_users;
 static Result control_result;
@@ -275,6 +276,7 @@ static Result query_open_users(unsigned command, AccountUid *users, bool *connec
         return control_result;
     }
     assert(command == 120);
+    probes++;
     if (opened > 0) users[1] = g_active_uid;
     if (opened > 1) users[2] = g_pinned_uid;
     return probe_result;
@@ -287,26 +289,28 @@ static Result query_open_users(unsigned command, AccountUid *users, bool *connec
 static void test_playing_user(void) {
     AccountUid user = g_pinned_uid;
     g_acc_inited = true;
+    g_cmd120_unsupported = false;
     opened = 1;
     probe_result = 0xf601;
-    assert(read_playing_user(&user) == -1 && controls == 0);
+    assert(read_playing_user(&user) == -1 && controls == 0 && probes == 1 && !g_cmd120_unsupported);
     probe_connected = true;
     control_users = 1;
-    assert(read_playing_user(&user) == -1 && controls == 0);
+    assert(read_playing_user(&user) == -1 && controls == 0 && probes == 2 && g_cmd120_unsupported);
     before_pid = 13;
     after_pid = 14;
     running_checks = 0;
-    assert(read_playing_user(&user) == -1 && !accountUidIsValid(&user));
+    assert(read_playing_user(&user) == -1 && !accountUidIsValid(&user) && probes == 2);
     after_pid = before_pid;
-    assert(read_playing_user(&user) == 1 && uid_eq(user, g_pinned_uid));
+    assert(read_playing_user(&user) == 1 && uid_eq(user, g_pinned_uid) && probes == 2);
     assert(g_open_user_fallback);
     control_users = 2;
-    assert(read_playing_user(&user) == 2 && !accountUidIsValid(&user));
+    assert(read_playing_user(&user) == 2 && !accountUidIsValid(&user) && probes == 2);
     control_users = 0;
-    assert(read_playing_user(&user) == -1 && !accountUidIsValid(&user));
+    assert(read_playing_user(&user) == -1 && !accountUidIsValid(&user) && probes == 2);
     control_result = 123;
-    assert(read_playing_user(&user) == -1 && !accountUidIsValid(&user));
-    assert(g_acc_inited && controls == 5 && exits == 0);
+    assert(read_playing_user(&user) == -1 && !accountUidIsValid(&user) && probes == 2);
+    assert(g_acc_inited && controls == 5 && probes == 2 && exits == 0);
+    g_cmd120_unsupported = false;
     probe_result = 123;
     assert(read_playing_user(&user) == -1 && controls == 5);
     probe_result = 0;

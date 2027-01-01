@@ -108,6 +108,7 @@ static u64          g_token_obtained_ms = 0;
 
 /* Poller-thread-only acc:u1 and backoff state. */
 static bool g_acc_inited = false;
+static bool g_cmd120_unsupported = false; /* Latch acc:u1 cmd 120 ConnectionClosed on FW without it. */
 static bool g_open_user_fallback; /* Poller only. Never authorize a named preview from this lookup. */
 static bool g_force_reauth = false;
 static u32  g_auth_fail_count = 0;
@@ -459,9 +460,15 @@ static int playing_user(AccountUid *out) {
     *out = (AccountUid){0};
     g_open_user_fallback = false;
     if (!g_acc_inited || !hosversionAtLeast(10, 0, 0)) return -1;
-    bool connected;
-    Result rc = query_open_users(120, users, &connected);
-    if (connected && rc == KERNELRESULT(ConnectionClosed)) {
+    bool connected = false;
+    Result rc = KERNELRESULT(ConnectionClosed);
+    if (!g_cmd120_unsupported) {
+        rc = query_open_users(120, users, &connected);
+        if (connected && rc == KERNELRESULT(ConnectionClosed)) {
+            g_cmd120_unsupported = true;
+        }
+    }
+    if (g_cmd120_unsupported) {
         /* ListOpenUsers includes applets. Only accept one open user while
          * the same application is running on both sides of the lookup.
          * Never turn an empty list into a last-player or pinned selection. */

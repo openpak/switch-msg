@@ -284,7 +284,9 @@ typedef struct { char nickname[32]; } AccountProfileBase;
 #define accountGetProfile(prof,uid) (*(prof)=0)
 #define accountProfileGet(prof,data,base) (*(prof))
 #define accountProfileClose(prof) ((void)(prof))
-#define accountGetLastOpenedUser(out) (*(out)=g_pinned_uid,0)
+static Result last_result;
+static AccountUid last_user = {{2,0}};
+#define accountGetLastOpenedUser(out) (*(out)=last_user,last_result)
 static OpmsgProfile g_tmp_profiles[OPMSG_MAX_PROFILES], g_profiles[OPMSG_MAX_PROFILES];
 static AccountUid g_pinned_uid = {{2,0}};
 static bool g_pinned = true;
@@ -379,6 +381,9 @@ static bool acc_check_profile_linked(AccountUid user, uint64_t *id) {
     return (linked_mask & *id) != 0;
 }
 
+#define idle_player_matches check_idle_player
+#include "idle.inc"
+#undef idle_player_matches
 #include "profiles.inc"
 #undef lg
 
@@ -403,6 +408,26 @@ static void test_selection(void) {
     puts("PASS closed account session discarded, next poll reconnects and healthy session reused");
     opened = 0;
     assert(refresh_profiles(false,&target,NULL) && uid_eq(target,g_pinned_uid));
+    g_pinned = false;
+    last_user = g_active_uid;
+    for (unsigned mask = 1; mask <= 3; mask += 2) {
+        linked_mask = mask;
+        assert(refresh_profiles(false,&target,NULL) && uid_eq(target,g_active_uid));
+        assert(check_idle_player(target));
+        last_result = 123;
+        assert(!check_idle_player(target));
+        assert(!refresh_profiles(false,&target,NULL) && !accountUidIsValid(&target));
+        assert(!strcmp(last_state,"active player lookup failed"));
+        last_result = 0;
+        last_user = (AccountUid){0};
+        assert(!check_idle_player(g_active_uid));
+        assert(!refresh_profiles(false,&target,NULL) && !accountUidIsValid(&target));
+        last_user = g_active_uid;
+    }
+    last_user = g_pinned_uid;
+    assert(!check_idle_player(g_active_uid));
+    assert(check_idle_player(g_pinned_uid));
+    puts("PASS failed or empty last-user lookup blocks selection and pending previews");
     /* Unlinked last-opened user does not fall back to another linked profile. */
     g_pinned = false;
     linked_mask = 1;

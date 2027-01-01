@@ -15,7 +15,7 @@ OpenPak's Nintendo Switch background messaging sysmodule, Tesla/Ultrahand compan
   - Long-polls `/_openpak/chat/events?after_id=<id>&timeout=20s` over `libnx` `ssl` + `bsd:u` (seeds `latest_id` with `timeout=0` on startup so old messages never fire stale toasts).
   - Emits native `overlayDisp` top-left notifications via `ovln:snd` (source `"overlay"`, tag `10001`, `0x50` bytes: NUL-terminated UTF-8 username in `0x00..0x3F`, little-endian `u64` `nsa_id` in `0x48..0x4F`, with an incrementing fallback counter when `nsa_id` is `0`). Ordinary chat toasts can include a short preview. HOME alerts request an eligible sender name, preview and avatar ID. The poller checks the selected profile and session before caching events and again after acquiring the notification sender for each toast, including within a batch. A player change or sign-out at that point drops pending previews without rewinding the event cursor.
   - Serves the `"opmsg"` CMIF IPC service (up to 4 concurrent sessions) backed by an in-memory cache of up to 10 conversations and 16 messages per thread.
-  - Authenticates automatically via `acc:u1` (`AccountServiceType_System`): enumerates local profiles, checks BAAS link status, fetches the selected profile's `id_token`, and exchanges it at `POST /_openpak/chat/device-token` for a scoped `chat:dm` RS256 bearer token (refreshed every 12 hours or on HTTP `401`). During play the single open player takes priority over an IPC pin. Outside gameplay auto mode picks the sole linked profile or follows `accountGetLastOpenedUser()` when multiple linked profiles exist; clients may pin a specific profile via IPC.
+  - Authenticates automatically via `acc:u1` (`AccountServiceType_System`): enumerates local profiles, checks BAAS link status, fetches the selected profile's `id_token`, and exchanges it at `POST /_openpak/chat/device-token` for a scoped `chat:dm` RS256 bearer token (refreshed every 12 hours or on HTTP `401`). During play the single open player takes priority over an IPC pin. When no player is open, auto mode requires a linked profile from `accountGetLastOpenedUser()`. Clients may pin a specific profile via IPC.
   - Supports an optional `msg_token.json` override (a non-empty `token` overrides `acc:u1` login; an empty/omitted `token` still allows overriding `base_url` for staging servers). Raw tokens are never logged.
 - **`openpak-msg.ovl` (`overlay/`):**
   - Lightweight 4-screen `libtesla` overlay consuming `opmsg` IPC only (zero TLS/SSL or sockets):
@@ -111,16 +111,15 @@ nonzero PID before and after the query: a single open player overrides any idle
 or pinned profile, multiple open players suppress delivery, and an empty open
 user list (for example homebrew or a title screen that has not opened an `acc`
 session) falls back to `accountGetLastOpenedUser()` just like the HOME menu.
-When `accountGetLastOpenedUser()` returns a valid unlinked local profile, the
-poller does not fall back to another linked profile; it only falls back to the
-first linked profile when no last-opened user is recorded yet. An in-flight
-poll is cancelled immediately if the active or last-opened player changes. A
-failed session, multiple open users, unlinked active player or player change
-suppresses delivery.
+In automatic mode a failed last-user lookup, invalid UID or unlinked player
+suppresses selection and delivery, even with a single linked profile.
+The poller rechecks the player before displaying a notification. A player
+change cancels the in-flight poll. An explicit IPC pin still takes priority
+over the last-opened profile when no game player is open.
 ListOpenUsers can include applets, so test with other apps closed. A
 single open user is weaker evidence than a game-specific user list.
 The fallback suppresses ordinary sender and text previews and allows
-only verified Community DMs when one user is open. An applet can also
+only verified Community alerts for the selected player. An applet can also
 open a user, so keep other apps closed. The HOME poll requests
 X-OpenPak-Chat-Preview: 1. Parse community_preview only after the player,
 installation and session checks. The native notification uses the sender

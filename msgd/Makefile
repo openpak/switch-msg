@@ -104,6 +104,7 @@ test:
 	sed '/^#include <switch.h>/d' source/http.h > $(TESTDIR)/poll_http.h
 	awk '/^static bool ensure_acc_init\(/{copy=1} /^static Result acc_open_baas_manager\(/{copy=0} copy{print}' source/main.c > $(TESTDIR)/account.inc
 	awk '/^static int playing_user\(/{copy=1} copy{print} copy && /^}/{exit}' source/main.c > $(TESTDIR)/playing.inc
+	awk '/^static bool idle_user\(/{copy=1} /^static bool still_playing\(/{copy=0} copy{print}' source/main.c > $(TESTDIR)/idle.inc
 	awk '/^static bool refresh_profiles\(/{copy=1} copy{print} copy && /^}/{exit}' source/main.c > $(TESTDIR)/profiles.inc
 	awk '/^static bool poll_current\(/{copy=1} /^static OpmsgHttpResult poll_events\(/{poll=1} copy{print} poll && /^}/{exit}' source/main.c > $(TESTDIR)/poll.inc
 	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \

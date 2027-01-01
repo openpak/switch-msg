@@ -11,8 +11,8 @@
  *     Enumerates local profiles, checks BAAS link status, fetches the selected profile's
  *     id_token via IManagerForSystemService, and exchanges it at
  *     POST /_openpak/chat/device-token for a scoped RS256 chat:dm bearer token (refreshed
- *     after 12 hours or on HTTP 401). Auto mode picks the sole linked profile or follows
- *     accountGetLastOpenedUser() when multiple linked profiles exist; clients may pin a
+ *     after 12 hours or on HTTP 401). Idle auto mode requires a linked profile from
+ *     accountGetLastOpenedUser(); clients may pin a
  *     profile (or return to Auto) via OPMSG_CMD_SELECT_PROFILE.
  *   - Optional override: sdmc:/atmosphere/config/openpak/msg_token.json
  *     {"base_url": "https://lp1.nso.nintendo.net", "token": "<scoped-dm-token>"}
@@ -489,7 +489,7 @@ static int playing_user(AccountUid *out) {
          * app opened one player, return 1 (strictly that player); if it opened
          * multiple players, return count > 1 (suppress); if it opened none
          * (e.g. homebrew or title screens) or on HOME, return 0 so the poller
-         * follows accountGetLastOpenedUser() (or a sole/pinned linked profile). */
+         * follows accountGetLastOpenedUser() (or a pinned linked profile). */
         uint64_t pid = running_application();
         if (!pid) {
             if (last_mode != 1) lg("active player: HOME menu");
@@ -524,50 +524,33 @@ static int playing_user(AccountUid *out) {
     return count;
 }
 
-static bool idle_player_matches(AccountUid player) {
-    AccountUid expected = {0};
-    bool pinned = false;
-    AccountUid pinned_uid = {0};
-    uint32_t linked_count = 0;
-    AccountUid first_linked = {0};
-    AccountUid linked_uids[OPMSG_MAX_PROFILES];
-    uint32_t n = 0;
+/* Never infer a player from the order of the linked accounts. */
+static bool idle_user(bool pinned, AccountUid pinned_uid, AccountUid *out) {
+    *out = (AccountUid){0};
+    if (pinned) {
+        *out = pinned_uid;
+    } else if (R_FAILED(accountGetLastOpenedUser(out))) {
+        return false;
+    }
+    return accountUidIsValid(out);
+}
 
+static bool idle_player_matches(AccountUid player) {
+    bool linked = false;
     mutexLock(&g_lock);
-    pinned = g_pinned;
-    pinned_uid = g_pinned_uid;
+    bool pinned = g_pinned;
+    AccountUid pinned_uid = g_pinned_uid;
     for (uint32_t i = 0; i < g_profile_count && i < OPMSG_MAX_PROFILES; i++) {
-        if (g_profiles[i].linked) {
-            AccountUid u = {{ g_profiles[i].uid[0], g_profiles[i].uid[1] }};
-            linked_uids[n++] = u;
-            if (linked_count == 0) first_linked = u;
-            linked_count++;
+        AccountUid uid = {{ g_profiles[i].uid[0], g_profiles[i].uid[1] }};
+        if (g_profiles[i].linked && uid_eq(uid, player)) {
+            linked = true;
+            break;
         }
     }
     mutexUnlock(&g_lock);
 
-    if (linked_count == 0) return false;
-    if (pinned) {
-        for (uint32_t i = 0; i < n; i++) {
-            if (uid_eq(linked_uids[i], pinned_uid)) {
-                expected = pinned_uid;
-                break;
-            }
-        }
-    } else {
-        AccountUid last = {0};
-        if (R_SUCCEEDED(accountGetLastOpenedUser(&last)) && accountUidIsValid(&last)) {
-            for (uint32_t i = 0; i < n; i++) {
-                if (uid_eq(linked_uids[i], last)) {
-                    expected = last;
-                    break;
-                }
-            }
-        } else {
-            expected = first_linked;
-        }
-    }
-    return accountUidIsValid(&expected) && uid_eq(expected, player);
+    AccountUid expected;
+    return linked && idle_user(pinned, pinned_uid, &expected) && uid_eq(expected, player);
 }
 
 static bool still_playing(AccountUid player) {
@@ -610,7 +593,6 @@ static bool refresh_profiles(
     if (count > OPMSG_MAX_PROFILES) count = OPMSG_MAX_PROFILES;
 
     uint32_t linked_count = 0;
-    int first_linked = -1;
     for (uint32_t i = 0; i < count; i++) {
         g_tmp_profiles[i].uid[0] = uids[i].uid[0];
         g_tmp_profiles[i].uid[1] = uids[i].uid[1];
@@ -636,7 +618,6 @@ static bool refresh_profiles(
         if (acc_check_profile_linked(uids[i], &nsa_id)) {
             g_tmp_profiles[i].linked = 1;
             g_tmp_profiles[i].nsa_id = nsa_id;
-            if (first_linked < 0) first_linked = (int)i;
             linked_count++;
         }
     }
@@ -652,36 +633,19 @@ static bool refresh_profiles(
     if (!manual_override && linked_count > 0) {
         AccountUid playing = {0};
         int opened = playing_user(&playing);
-        if (opened != 0) {
-            pinned = false;
+        if (opened != 0) pinned = false;
+        bool identified = opened == 1 ||
+            (opened == 0 && idle_user(pinned, pinned_uid, &playing));
+        if (identified) {
             for (uint32_t i = 0; i < count; i++) {
-                if (opened == 1 && g_tmp_profiles[i].linked && uid_eq(uids[i], playing)) {
+                if (g_tmp_profiles[i].linked && uid_eq(uids[i], playing)) {
                     target_idx = (int)i;
                     break;
                 }
-            }
-        } else if (pinned) {
-            for (uint32_t i = 0; i < count; i++) {
-                if (g_tmp_profiles[i].linked && uid_eq(uids[i], pinned_uid)) {
-                    target_idx = (int)i;
-                    break;
-                }
-            }
-        } else {
-            AccountUid last = { { 0, 0 } };
-            if (R_SUCCEEDED(accountGetLastOpenedUser(&last)) && accountUidIsValid(&last)) {
-                for (uint32_t i = 0; i < count; i++) {
-                    if (g_tmp_profiles[i].linked && uid_eq(uids[i], last)) {
-                        target_idx = (int)i;
-                        break;
-                    }
-                }
-            } else {
-                target_idx = first_linked;
             }
         }
 
-        if (opened < 0) registration_state("active player lookup failed");
+        if (opened < 0 || (opened == 0 && !identified)) registration_state("active player lookup failed");
         else if (opened > 1) registration_state("multiple active players");
         else if (target_idx < 0) registration_state("active player not linked");
     } else if (!manual_override) {

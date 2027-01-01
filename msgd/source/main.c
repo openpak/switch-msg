@@ -42,9 +42,10 @@
 #define LOG_PATH              "sdmc:/atmosphere/openpak-msgd.log"
 #define PROFILE_CHECK_MS      15000ULL
 #define TOKEN_REFRESH_MS      (12ULL * 3600ULL * 1000ULL)
-#define ACC_ASYNC_TIMEOUT_NS  (10ULL * 1000ULL * 1000ULL * 1000ULL)
+#define ACC_ASYNC_TIMEOUT_NS  (25ULL * 1000ULL * 1000ULL * 1000ULL)
+#define ACC_CANCEL_WAIT_NS    (2ULL * 1000ULL * 1000ULL * 1000ULL)
 #define AUTH_BACKOFF_FIRST_MS 15000ULL
-#define AUTH_BACKOFF_MAX_MS   30000ULL
+#define AUTH_BACKOFF_MAX_MS   60000ULL
 #define OFFLINE_RETRY_MS      5000ULL
 #define ERROR_RETRY_MS        5000ULL
 #define KERNEL_ERR_CLOSED     0xf601U
@@ -311,13 +312,15 @@ static Result acc_wait_async_context(Service *async_ctx, u64 timeout_ns) {
     Event ev;
     eventLoadRemote(&ev, ev_handle, false);
     rc = eventWait(&ev, timeout_ns);
-    eventClose(&ev);
 
     if (R_FAILED(rc)) {
         lg("acc IAsyncContext wait failed rc=0x%x", rc);
         serviceDispatch(async_ctx, 1); /* Cancel */
+        (void)eventWait(&ev, ACC_CANCEL_WAIT_NS);
+        eventClose(&ev);
         return rc;
     }
+    eventClose(&ev);
 
     rc = serviceDispatch(async_ctx, 3); /* GetResult */
     if (R_FAILED(rc)) {
@@ -375,7 +378,7 @@ static Result acc_set_system_program_id(Service *mgr) {
     );
 }
 
-static bool acc_fetch_id_token(AccountUid uid, char *out_buf, size_t out_cap) {
+static bool acc_fetch_id_token(AccountUid uid, char *out_buf, size_t out_cap, bool allow_cache) {
     memset(out_buf, 0, out_cap);
     Service mgr;
     Result rc = acc_open_baas_manager(uid, &mgr);
@@ -389,6 +392,16 @@ static bool acc_fetch_id_token(AccountUid uid, char *out_buf, size_t out_cap) {
         lg("acc SetSystemProgramIdentification failed rc=0x%x", rc);
         serviceClose(&mgr);
         return false;
+    }
+
+    if (allow_cache) {
+        rc = acc_load_id_token_cache(&mgr, out_buf, out_cap);
+        if (R_SUCCEEDED(rc) && out_buf[0] != '\0') {
+            serviceClose(&mgr);
+            lg("acc id_token loaded from cache (len=%u)", (unsigned)strlen(out_buf));
+            return true;
+        }
+        memset(out_buf, 0, out_cap);
     }
 
     Service async_ctx;
@@ -422,10 +435,12 @@ static bool acc_fetch_id_token(AccountUid uid, char *out_buf, size_t out_cap) {
     return true;
 }
 
-static void record_auth_failure(u64 now) {
+static void record_auth_failure(void) {
     g_auth_fail_count++;
-    u64 backoff = (g_auth_fail_count <= 1) ? AUTH_BACKOFF_FIRST_MS : AUTH_BACKOFF_MAX_MS;
-    g_auth_retry_after_ms = now + backoff;
+    u64 backoff = AUTH_BACKOFF_FIRST_MS;
+    if (g_auth_fail_count == 2) backoff = 30000ULL;
+    else if (g_auth_fail_count >= 3) backoff = AUTH_BACKOFF_MAX_MS;
+    g_auth_retry_after_ms = now_ms() + backoff;
 }
 
 static void registration_state(const char *state);
@@ -730,14 +745,15 @@ static bool exchange_device_token(
     bool reset_cache,
     u64 now
 ) {
-    if (!acc_fetch_id_token(uid, g_id_token_buf, sizeof(g_id_token_buf))) {
-        record_auth_failure(now);
+    bool tried_cache = !g_force_reauth;
+    if (!acc_fetch_id_token(uid, g_id_token_buf, sizeof(g_id_token_buf), tried_cache)) {
+        record_auth_failure();
         return false;
     }
 
     if (!opmsg_http_init()) {
         memset(g_id_token_buf, 0, sizeof(g_id_token_buf));
-        record_auth_failure(now);
+        record_auth_failure();
         lg("opmsg_http_init failed during device-token exchange");
         return false;
     }
@@ -749,13 +765,26 @@ static bool exchange_device_token(
     );
     memset(g_id_token_buf, 0, sizeof(g_id_token_buf));
 
+    if (hr == OPMSG_HTTP_OK && (resp.status == 401 || resp.status == 403) && tried_cache) {
+        lg("cached acc id_token rejected (HTTP %d); refreshing via EnsureIdTokenCacheAsync", resp.status);
+        if (!acc_fetch_id_token(uid, g_id_token_buf, sizeof(g_id_token_buf), false)) {
+            record_auth_failure();
+            return false;
+        }
+        hr = opmsg_http_request(
+            base_cfg, "POST", "/_openpak/chat/device-token",
+            NULL, 0, NULL, g_id_token_buf, 10000, NULL, &resp
+        );
+        memset(g_id_token_buf, 0, sizeof(g_id_token_buf));
+    }
+
     if (hr != OPMSG_HTTP_OK) {
-        record_auth_failure(now);
+        record_auth_failure();
         lg("device-token exchange failed hr=%d", (int)hr);
         return false;
     }
     if (resp.status != 200) {
-        record_auth_failure(now);
+        record_auth_failure();
         lg("device-token exchange HTTP %d", resp.status);
         return false;
     }
@@ -763,17 +792,19 @@ static bool exchange_device_token(
     memset(g_chat_token_buf, 0, sizeof(g_chat_token_buf));
     if (!opmsg_parse_device_token_json(resp.body, resp.body_len, g_chat_token_buf, sizeof(g_chat_token_buf))) {
         memset(g_chat_token_buf, 0, sizeof(g_chat_token_buf));
-        record_auth_failure(now);
+        record_auth_failure();
         lg("device-token response parse failed");
         return false;
     }
 
+    u64 obtained_at = now_ms();
+    (void)now;
     mutexLock(&g_lock);
     g_cfg = *base_cfg;
     opmsg_utf8_copy(g_cfg.token, sizeof(g_cfg.token), g_chat_token_buf, strlen(g_chat_token_buf));
     g_using_manual_token = false;
     g_active_uid = uid;
-    g_token_obtained_ms = now;
+    g_token_obtained_ms = obtained_at;
     g_cache.status.authenticated = 1;
     g_cache.status.connected = 1;
     g_cache.status.last_error = OPMSG_OK;
@@ -963,7 +994,7 @@ static bool handle_auth_status(int status) {
                 g_auth_fail_count = 0;
                 g_auth_retry_after_ms = 0;
             } else {
-                record_auth_failure(now);
+                record_auth_failure();
             }
         }
         lg("server rejected token with HTTP %d", status);

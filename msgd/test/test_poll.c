@@ -50,9 +50,15 @@ static int playing_user(AccountUid *out) {
     if (switched || (scenario == CHANGE_AFTER_FIRST && sent)) out->uid[0]++;
     return opened;
 }
+static bool idle_match = true;
+static bool idle_player_matches(AccountUid player) {
+    if (!idle_match) return false;
+    return !switched && uid_eq(player, g_active_uid);
+}
 static bool still_playing(AccountUid player) {
     AccountUid current;
-    return playing_user(&current) == 1 && uid_eq(current,player);
+    int o = playing_user(&current);
+    return (o == 1 && uid_eq(current, player)) || (o == 0 && idle_player_matches(player));
 }
 static bool handle_auth_status(int status) { return status == 200; }
 static void send_dm_toast_locked(const char *name, const char *preview, uint64_t id) {
@@ -76,7 +82,7 @@ static OpmsgHttpResult respond(OpmsgHttpResponse *resp, const OpmsgConfig *cfg, 
     if (community_test) {
         static char json[512];
         assert(opmsg_attach_installation(cfg, "GET", path) == expect_proof);
-        assert(cfg->home_registration == (expect_proof && sequence >= 18));
+        assert(cfg->home_registration == (expect_proof && sequence >= 19));
         if (scenario == CHANGE_DURING_GAME_POLL) switched = true;
         checks_after_response = 0;
         snprintf(json, sizeof(json),
@@ -158,72 +164,107 @@ static void test_community_delivery(void) {
     community_poll(1, true, true, 0);
     community_poll(2, false, true, 1);
     community_poll(2, false, true, 1);
+    /* HOME menu (opened == 0) delivers when idle selection matches the signed-in player. */
     opened = 0;
-    community_poll(3, false, false, 1);
+    community_poll(3, false, true, 2);
+    /* If the HOME last-opened profile changes away from the signed-in player, cancel & clear. */
+    idle_match = false;
+    {
+        OpmsgConfig cfg = g_cfg;
+        sequence = 4;
+        checks_after_response = -1;
+        expect_proof = false;
+        assert(poll_events(&cfg, false, NULL) == OPMSG_HTTP_CANCELLED);
+        assert(g_profile_changed && !g_cache.community.grant[0]);
+        g_profile_changed = false;
+        g_cache.status.authenticated = true;
+    }
+    idle_match = true;
     opened = 1;
-    community_poll(4, false, true, 1);
     community_poll(5, false, true, 2);
+    community_poll(6, false, true, 3);
     g_using_manual_token = true;
-    community_poll(6, false, false, 2);
+    community_poll(7, false, false, 3);
     g_using_manual_token = false;
-    community_poll(7, false, true, 2);
+    community_poll(8, false, true, 3);
     late = REVOKE;
-    community_poll(8, false, true, 2);
+    community_poll(9, false, true, 3);
     assert(!g_cache.community.grant[0]);
     put_file(KEY, TEST_KEY);
     late = KEEP;
-    community_poll(9, false, true, 2);
+    community_poll(10, false, true, 3);
     late = ROTATE;
-    community_poll(10, false, true, 2);
+    community_poll(11, false, true, 3);
     assert(!g_cache.community.grant[0]);
     late = KEEP;
-    community_poll(11, false, true, 2);
     community_poll(12, false, true, 3);
+    community_poll(13, false, true, 4);
     late = FORGET;
-    community_poll(13, false, true, 3);
+    community_poll(14, false, true, 4);
     assert(!g_cache.community.grant[0]);
     put_file(PROFILE, "saved");
     late = KEEP;
-    community_poll(14, false, true, 3);
+    community_poll(15, false, true, 4);
     late = PLAYER_CHANGED;
-    community_poll(15, false, true, 3);
+    community_poll(16, false, true, 4);
     assert(!g_cache.community.grant[0]);
     opened = 1;
     late = KEEP;
-    community_poll(16, false, true, 3);
+    community_poll(17, false, true, 4);
     late = SESSION_ENDED;
-    community_poll(17, false, true, 3);
+    community_poll(18, false, true, 4);
     assert(!g_cache.community.grant[0]);
     assert(!remove(KEY) && !remove(PROFILE));
     late = KEEP;
     g_cache.status.authenticated = true;
     assert(!rmdir(COMMUNITY_CONFIG_DIR));
-    opened = 0;
-    community_poll(18, false, false, 3);
+    opened = -1;
+    {
+        OpmsgConfig cfg = g_cfg;
+        sequence = 19;
+        checks_after_response = -1;
+        expect_proof = false;
+        assert(poll_events(&cfg, false, NULL) == OPMSG_HTTP_CANCELLED);
+        g_profile_changed = false;
+        g_cache.status.authenticated = true;
+    }
     assert(access(COMMUNITY_CONFIG_DIR, F_OK) != 0);
     opened = 1;
     put_file(COMMUNITY_CONFIG_DIR, "occupied");
-    community_poll(18, false, false, 3);
+    community_poll(19, false, false, 4);
     assert(!strcmp(last_state, "HOME storage unavailable"));
     assert(!remove(COMMUNITY_CONFIG_DIR));
-    community_poll(18, false, true, 3);
+    community_poll(19, false, true, 4);
     assert(!strcmp(last_state, "HOME key ready"));
     unsigned before = changes;
     char key[65];
     assert(opmsg_load_installation(PROFILE ".home", key));
     assert(!opmsg_create_home_key(PROFILE ".home", (const uint8_t *)TEST_KEY));
-    community_poll(19, false, true, 4);
+    community_poll(20, false, true, 5);
     assert(changes == before);
+    /* HOME menu delivery with HOME key when idle profile matches; cancelled on mismatch. */
     opened = 0;
-    community_poll(20, false, false, 4);
+    community_poll(21, false, true, 6);
+    idle_match = false;
+    {
+        OpmsgConfig cfg = g_cfg;
+        sequence = 22;
+        checks_after_response = -1;
+        expect_proof = false;
+        assert(poll_events(&cfg, false, NULL) == OPMSG_HTTP_CANCELLED);
+        assert(g_profile_changed && !g_cache.community.grant[0]);
+        g_profile_changed = false;
+        g_cache.status.authenticated = true;
+    }
+    idle_match = true;
     opened = 1;
-    community_poll(21, false, true, 4);
+    community_poll(23, false, true, 6);
     late = DELETE_HOME;
-    community_poll(22, false, true, 4);
+    community_poll(24, false, true, 6);
     assert(!g_cache.community.grant[0]);
     late = KEEP;
     put_file(PROFILE ".home", "broken");
-    community_poll(23, false, false, 4);
+    community_poll(25, false, false, 6);
     assert(!strcmp(last_state, "HOME key unreadable"));
     struct stat st;
     assert(!stat(PROFILE ".home", &st) && st.st_size == 6);
@@ -295,7 +336,8 @@ static void test_playing_user(void) {
     assert(read_playing_user(&user) == -1 && controls == 0 && probes == 1 && !g_cmd120_unsupported);
     probe_connected = true;
     control_users = 1;
-    assert(read_playing_user(&user) == -1 && controls == 0 && probes == 2 && g_cmd120_unsupported);
+    /* With no running application on HOME, fallback returns 0 so HOME notifications follow the last-opened profile. */
+    assert(read_playing_user(&user) == 0 && controls == 0 && probes == 2 && g_cmd120_unsupported);
     before_pid = 13;
     after_pid = 14;
     running_checks = 0;

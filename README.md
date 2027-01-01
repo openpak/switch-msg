@@ -105,10 +105,14 @@ The poller queries acc:u1 command 120 on a separate short-lived session.
 On firmware 23.6.0 the session closed with `0xf601` while command 3 succeeded.
 Only that query error enables a fallback to ListOpenUsers, and once observed
 on a connected session the poller latches the fallback so it does not keep
-re-opening and force-closing `acc:u1` sessions on every poll. The fallback
-uses pm:dmnt solely to read the application process ID, requiring the same
-nonzero ID before and after the query. A failed session, missing game,
-empty list, multiple users or player change suppresses delivery.
+re-opening and force-closing `acc:u1` sessions on every poll. While an
+application is running (`pm:dmnt` nonzero PID), the fallback requires the same
+nonzero PID before and after the query and accepts only a single open player
+(overriding any idle or pinned profile). While on the HOME menu (no running
+application), it returns `0` so notifications follow the sole linked profile or
+`accountGetLastOpenedUser()` (or an explicit IPC pin), and immediately cancels
+in-flight polls if the active or last-opened player changes. A failed session,
+empty game user list, multiple open users or player change suppresses delivery.
 ListOpenUsers can include applets, so test with other apps closed. A
 single open user is weaker evidence than a game-specific user list.
 The fallback suppresses ordinary sender and text previews and allows

@@ -469,14 +469,15 @@ static int playing_user(AccountUid *out) {
         }
     }
     if (g_cmd120_unsupported) {
-        /* ListOpenUsers includes applets. Only accept one open user while
-         * the same application is running on both sides of the lookup.
-         * Never turn an empty list into a last-player or pinned selection. */
+        /* ListOpenUsers includes applets. While an application is running,
+         * require the same nonzero PID on both sides of the lookup and a
+         * single open player. On HOME (no application), return 0 so the
+         * poller can follow the last-opened or sole linked profile. */
         uint64_t pid = running_application();
         if (!pid) {
-            if (last_mode != 1) lg("active player: no application confirmed");
+            if (last_mode != 1) lg("active player: HOME menu");
             last_mode = 1;
-            return -1;
+            return 0;
         }
         memset(users, 0, sizeof(users));
         rc = query_open_users(3, users, &connected);
@@ -505,9 +506,58 @@ static int playing_user(AccountUid *out) {
     return g_open_user_fallback && !count ? -1 : count;
 }
 
+static bool idle_player_matches(AccountUid player) {
+    AccountUid expected = {0};
+    bool pinned = false;
+    AccountUid pinned_uid = {0};
+    uint32_t linked_count = 0;
+    AccountUid first_linked = {0};
+    AccountUid linked_uids[OPMSG_MAX_PROFILES];
+    uint32_t n = 0;
+
+    mutexLock(&g_lock);
+    pinned = g_pinned;
+    pinned_uid = g_pinned_uid;
+    for (uint32_t i = 0; i < g_profile_count && i < OPMSG_MAX_PROFILES; i++) {
+        if (g_profiles[i].linked) {
+            AccountUid u = {{ g_profiles[i].uid[0], g_profiles[i].uid[1] }};
+            linked_uids[n++] = u;
+            if (linked_count == 0) first_linked = u;
+            linked_count++;
+        }
+    }
+    mutexUnlock(&g_lock);
+
+    if (linked_count == 0) return false;
+    if (pinned) {
+        for (uint32_t i = 0; i < n; i++) {
+            if (uid_eq(linked_uids[i], pinned_uid)) {
+                expected = pinned_uid;
+                break;
+            }
+        }
+    } else if (linked_count == 1) {
+        expected = first_linked;
+    } else {
+        AccountUid last = {0};
+        if (R_SUCCEEDED(accountGetLastOpenedUser(&last)) && accountUidIsValid(&last)) {
+            for (uint32_t i = 0; i < n; i++) {
+                if (uid_eq(linked_uids[i], last)) {
+                    expected = last;
+                    break;
+                }
+            }
+        }
+        if (!accountUidIsValid(&expected)) expected = first_linked;
+    }
+    return accountUidIsValid(&expected) && uid_eq(expected, player);
+}
+
 static bool still_playing(AccountUid player) {
     AccountUid current = {0};
-    return playing_user(&current) == 1 && uid_eq(current, player);
+    int opened = playing_user(&current);
+    return (opened == 1 && uid_eq(current, player)) ||
+           (opened == 0 && idle_player_matches(player));
 }
 
 /*
@@ -1056,8 +1106,9 @@ static bool poll_can_notify(const OpmsgConfig *cfg, AccountUid player, bool devi
         AccountUid current = {0};
         int opened = playing_user(&current);
         if (!community && g_open_user_fallback) return false;
-        /* Ordinary chat also supports a selected profile outside a game. */
-        if (opened == 0 ? community : (opened != 1 || !uid_eq(current, player))) return false;
+        bool ok = (opened == 1 && uid_eq(current, player)) ||
+                  (opened == 0 && idle_player_matches(player));
+        if (!ok) return false;
     }
     mutexLock(&g_lock);
     bool valid = poll_current(cfg, player);
@@ -1183,14 +1234,15 @@ static OpmsgHttpResult poll_events_once(OpmsgConfig *cfg, bool seed_only, bool *
     if (device) {
         AccountUid current = {0};
         int opened = playing_user(&current);
-        if (opened != 0 && (opened != 1 || !uid_eq(current, player))) {
+        bool ok = (opened == 1 && uid_eq(current, player)) ||
+                  (opened == 0 && idle_player_matches(player));
+        if (!ok) {
             mutexLock(&g_lock);
             g_profile_changed = true;
             opmsg_cache_clear_data(&g_cache);
             mutexUnlock(&g_lock);
             return OPMSG_HTTP_CANCELLED;
         }
-        registered = registered && opened == 1;
     }
     if (!handle_auth_status(resp.status)) {
         return OPMSG_HTTP_ERR_NET;

@@ -352,8 +352,10 @@ OpmsgHttpResult opmsg_http_request(
 
 done:
     memset(g_req, 0, sizeof(g_req));
-    if (have_conn) sslConnectionClose(&conn);
+    /* libnx requires the descriptor returned by SetSocketDescriptor
+     * to be closed before its SSL connection, including on cancellation. */
     if (ssl_fd >= 0) bsdClose(ssl_fd);
+    if (have_conn) sslConnectionClose(&conn);
     if (sfd >= 0 && sfd != ssl_fd) bsdClose(sfd);
     if (have_ctx) sslContextClose(&ctx);
     return result;

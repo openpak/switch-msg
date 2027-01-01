@@ -139,6 +139,16 @@ opening Chat. Save and close the game before opening HOME Chat to read it.
 Opening Chat with a suspended game has frozen HOME during testing.
 Back up exefs.nsp before replacing a boot module.
 
+### Poll connection cleanup
+
+The poller uses raw BSD descriptors. As required by the libnx
+`sslConnectionSetSocketDescriptor` contract, it closes the returned
+descriptor before `sslConnectionClose`, then releases any distinct original
+socket and the context. `make test` exercises the shared HTTPS exit path
+with separate, identical and absent descriptors, partial setup and request
+buffer clearing. This host test does not run firmware services or establish
+the cause of the suspended-game freeze.
+
 ### Standalone applet
 
 After applet opt-in, the poller reads exactly 64 lowercase hex characters

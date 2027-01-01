@@ -109,3 +109,7 @@ test:
 	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
 		-I../include -Isource -I$(TESTDIR) -o $(TESTDIR)/test_poll test/test_poll.c source/core.c
 	$(TESTDIR)/test_poll
+	awk '/^done:/{copy=1; next} copy && /return result;/{exit} copy{print}' source/http.c > $(TESTDIR)/cleanup.inc
+	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+		-I$(TESTDIR) -o $(TESTDIR)/test_cleanup test/test_cleanup.c
+	$(TESTDIR)/test_cleanup
